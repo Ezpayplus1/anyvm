@@ -48,6 +48,14 @@ class Args(unittest.TestCase):
                     anyvm.validate({**BASE, **bad})
         self.assertIn("-netdev user,id=net", self.args())
 
+    def test_ports(self):
+        self.assertIn("user,id=net,hostfwd=tcp::10022-:22,hostfwd=tcp::8080-:80", self.args(ports="22, 8080:80"))
+        with mock.patch.object(anyvm, "networks", lambda: ["br0"]):
+            self.assertNotIn("hostfwd", self.args(ports="22", net="br0"))
+        for bad in ("x", "80:22", "70000", "0", "22 10022:80", "22-:23,smb=/"):
+            with self.assertRaises(anyvm.UserError, msg=bad):
+                self.args(ports=bad)
+
     def test_windows_host(self):
         with mock.patch.object(anyvm.sys, "platform", "win32"), mock.patch.object(anyvm, "HOST_ARCH", "x86_64"):
             args = self.args()

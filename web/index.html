@@ -27,12 +27,12 @@
   .choice input { width: auto; min-height: 0; grid-row: span 2 }
   .pick { display: inline-block; margin-top: 8px } .pick input { position: absolute; opacity: 0; width: 1px; min-height: 0; height: 1px; padding: 0 }
   progress { width: 100%; accent-color: var(--accent) } .note { margin: 0 } a { color: var(--accent) } a.main { color: light-dark(#fff, #10202f) }
-  label { display: grid; gap: 2px } .wide { grid-column: 1 / -1 }
+  label { display: grid; gap: 2px; align-content: start } .wide { grid-column: 1 / -1 }
   input, select { font: inherit; padding: 8px; min-height: 44px; width: 100%; box-sizing: border-box }
   small { opacity: .75 } details { padding: 4px 0 } details label { margin-top: 10px }
   [role=alert] { color: var(--bad); margin: 0 } [hidden] { display: none !important }
 </style>
-<header><h1>AnyVM</h1><button class="main" id="new">สร้าง VM</button></header>
+<header><h1>AnyVM</h1><button class="main" id="new" disabled>สร้าง VM</button></header>
 <p role="alert" id="error"></p>
 <main id="list"></main>
 
@@ -61,6 +61,7 @@
         <option value="disk">ดิสก์ (ถ้าว่างจะไปตัวถัดไป)</option><option value="cdrom">ISO</option><option value="usb">USB</option>
         <option value="floppy">ดิสก์เก็ต</option><option value="net">เครือข่าย (PXE)</option><option value="recovery">macOS Recovery</option></select></label>
       <label data-qemu>อินเทอร์เน็ต<select name="net"></select><small id="nethelp"></small></label>
+      <label data-qemu id="portbox">ให้เครื่องอื่นในบ้านเข้า VM<input name="ports" autocomplete="off" placeholder="เช่น 22 3389"><small>พอร์ตใน VM: 22 = SSH, 3389 = รีโมต Windows, 80 = เว็บ ใช้ได้ทั้ง Wi-Fi และสายแลน</small></label>
       <label data-qemu>เฟิร์มแวร์<select name="firmware">
         <option value="uefi">UEFI</option><option value="secure">UEFI + Secure Boot</option><option value="bios">BIOS (Legacy)</option></select></label>
      </div>
@@ -143,6 +144,11 @@ function card(vm) {
     w.className = 'danger'; w.textContent = 'ช้า: ตัวเร่ง VM ยังไม่เปิด ปิดโปรแกรมแล้วเปิดด้วย AnyVM.bat หรือ anyvm.sh อีกครั้ง ถ้ายังช้าให้ดู README';
     el.append(w);
   }
+  if (vm.state === 'running' && vm.ports && !vm.net) {
+    const w = document.createElement('p');
+    w.className = 'note'; w.textContent = 'เข้าจากเครื่องอื่นในบ้าน: ' + vm.ports.split(' ').map(p => { const [a, b] = p.split(':'); return `${data.ip || 'IP ของคอม'}:${a} (พอร์ต ${b} ใน VM)`; }).join(', ');
+    el.append(w);
+  }
   if (vm.state === 'creating') {
     const bar = document.createElement('progress');
     bar.max = 100; bar.setAttribute('aria-label', 'ความคืบหน้า');
@@ -163,6 +169,7 @@ function card(vm) {
 }
 async function refresh() {
   try { data = await call(''); } catch (e) { $('error').textContent = e.message.includes('fetch') ? 'ติดต่อโปรแกรมไม่ได้' : e.message; last = ''; return; }
+  $('new').disabled = false;
   const now = JSON.stringify(data);
   if (now === last) return;  // ไม่วาดใหม่ถ้าไม่มีอะไรเปลี่ยน เพื่อไม่ให้โฟกัสหลุด
   last = now;
@@ -176,6 +183,7 @@ async function refresh() {
 function adapt() {
   const mac = f.os.value === 'macos';
   form.querySelectorAll('[data-qemu]').forEach(e => e.hidden = mac);
+  $('portbox').hidden = mac || !!f.net.value;  // อยู่วงเดียวกับคอมแล้วเข้า VM ได้ตรง ๆ
   $('isolabel').textContent = mac ? 'ไฟล์ IPSW (ไม่จำเป็น)' : 'ไฟล์ ISO';
   for (const o of f.boot.options) o.disabled = mac ? !['disk', 'recovery'].includes(o.value) : o.value === 'recovery';
   if (f.boot.selectedOptions[0].disabled) f.boot.value = 'disk';
@@ -250,6 +258,7 @@ $('file').onchange = async () => {
   } catch (e) { $('formerror').textContent = e.message; }
   $('file').value = ''; $('save').disabled = false;
 };
+f.net.onchange = adapt;
 f.os.onchange = () => { adapt(); defaults(); };
 $('new').onclick = () => open(null);
 $('cancel').onclick = () => $('dialog').close();

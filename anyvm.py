@@ -61,13 +61,40 @@ def networks():
     return sorted(filter(None, found))
 
 
+def lan_ip():
+    """IP ของคอมในวงที่ใช้อยู่ตอนนี้ ไม่ว่าจะเป็น Wi-Fi หรือสายแลน (ไม่ได้ส่งข้อมูลออกไป)"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("10.255.255.255", 1))
+            return s.getsockname()[0]
+        except OSError:
+            return ""
+
+
+def parse_ports(text):
+    """"22 8080:80" -> [(10022, 22), (8080, 80)] เป็น (พอร์ตของคอม, พอร์ตใน VM)"""
+    pairs = []
+    for item in re.split(r"[\s,]+", text.strip()) if text.strip() else []:
+        found = re.fullmatch(r"(?:(\d{1,5}):)?(\d{1,5})", item)
+        if not found:
+            raise UserError("พอร์ตต้องเป็นตัวเลข เช่น 22 หรือ 8080:80")
+        inside = int(found[2])
+        outside = int(found[1] or (inside if inside >= 1024 else inside + 10000))  # พอร์ตต่ำกว่า 1024 ต้องใช้สิทธิ์ผู้ดูแล
+        if not (1 <= inside <= 65535 and 1024 <= outside <= 65535):
+            raise UserError("พอร์ตของคอมต้องอยู่ระหว่าง 1024 ถึง 65535")
+        pairs.append((outside, inside))
+    if len({p[0] for p in pairs}) < len(pairs):
+        raise UserError("ใช้พอร์ตของคอมซ้ำกัน")
+    return pairs
+
+
 def new_mac():
     return "52:54:00:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(3))
 
 
 def validate(raw):
     """ตรวจค่าจากฟอร์ม แล้วคืนเฉพาะช่องที่รู้จัก"""
-    vm = {k: str(raw.get(k) or "").strip() for k in ("name", "os", "arch", "firmware", "boot", "source", "netboot", "append", "get", "net", *FILES)}
+    vm = {k: str(raw.get(k) or "").strip() for k in ("name", "os", "arch", "firmware", "boot", "source", "netboot", "append", "get", "net", "ports", *FILES)}
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", vm["name"]):
         raise UserError("ชื่อใช้ได้เฉพาะ a-z 0-9 และ - ยาวไม่เกิน 31 ตัว")
     for key, allowed in (("os", OSES), ("arch", ("x86_64", "aarch64")), ("firmware", FIRMWARE), ("boot", BOOT)):
@@ -77,6 +104,7 @@ def validate(raw):
         raise UserError(f"ไม่พบเครือข่าย {vm['net']} ในเครื่องนี้")
     if vm["net"] and vm["netboot"]:
         raise UserError("ไฟล์บูตเครือข่ายใช้กับเน็ตแบบวงเดียวกับคอมไม่ได้ VM จะใช้เซิร์ฟเวอร์ PXE ในวง LAN แทน")
+    vm["ports"] = " ".join(f"{a}:{b}" for a, b in parse_ports(vm["ports"]))
     if vm["get"] and vm["get"] not in CATALOG:
         raise UserError("ไม่รู้จัก OS ที่ให้โหลด")
     for key, low, high in (("cpus", 1, 256), ("ram", 16, 1 << 20), ("disk", 1, 1 << 16)):
@@ -232,6 +260,8 @@ def qemu_args(vm, port, tpm=False):
         net += f",bootfile={q(vm['netboot'])}"
     elif vm["netboot"]:
         net += f",tftp={q(Path(vm['netboot']).parent)},bootfile={q(Path(vm['netboot']).name)}"
+    if not vm.get("net"):
+        net += "".join(f",hostfwd=tcp::{a}-:{b}" for a, b in parse_ports(vm.get("ports", "")))
     nic = "rtl8139" if os_ == "legacy" else "e1000e" if os_ == "windows" and x86 else "virtio-net-pci"
     args += ["-netdev", net, "-device", f"{nic},netdev=net,bootindex={index['net']}" + (f",mac={vm['mac']}" if vm.get("mac") else "")]
 
@@ -287,6 +317,7 @@ def after(p, d, done):
                 try:
                     done()
                 except (UserError, OSError) as e:
+                    running[d.name]["failed"] = True
                     with open(d / "log.txt", "a", encoding="utf-8") as log:
                         log.write(f"\n{e}\n")
     threading.Thread(target=wait, daemon=True).start()
@@ -392,6 +423,12 @@ def start(name):
         return
     if not (d / "disk.qcow2").exists():
         raise UserError("ดิสก์ยังสร้างไม่เสร็จหรือสร้างไม่สำเร็จ ดูบันทึกของ VM")
+    for outside, _ in [] if vm.get("net") else parse_ports(vm.get("ports", "")):
+        with socket.socket() as s:
+            try:
+                s.bind(("", outside))
+            except OSError:
+                raise UserError(f"พอร์ต {outside} ของคอมมีโปรแกรมหรือ VM อื่นใช้อยู่ เปลี่ยนในตั้งค่า เช่น {outside + 1}:พอร์ตใน VM")
     port, password = free_port(), secrets.token_hex(4)
     swtpm = shutil.which("swtpm") if vm["os"] == "windows" and vm["firmware"] != "bios" else None
     argv = qemu_args(vm, port, bool(swtpm))
@@ -482,7 +519,8 @@ def listing():
         log = path.parent / "log.txt"
         vm["state"] = {"create": "creating", "run": "running"}[entry["kind"]] if entry else "stopped"
         vm["log"] = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log.read_text("utf-8", "replace")[-1500:]) if log.exists() else ""
-        vm["failed"] = path.parent.name in running and not entry and running[path.parent.name]["p"].returncode != 0
+        ended = None if entry else running.get(path.parent.name)
+        vm["failed"] = bool(ended and (ended.get("failed") or ended["p"].returncode != 0))
         percent = re.findall(r"^(\d+)%", vm["log"], re.M)
         vm["progress"] = int(percent[-1]) if entry and entry["kind"] == "create" and percent else None
         vm["slow"] = vm["state"] == "running" and "failed to initialize" in vm["log"]  # QEMU หาตัวเร่งไม่เจอ
@@ -493,7 +531,7 @@ def listing():
         vms.append(vm)
     images = HOME / "images"
     return {"vms": vms, "images": sorted(p.name for p in images.iterdir() if p.is_file() and p.suffix != ".part"), "imagesDir": str(images),
-            "arch": HOST_ARCH, "windows11": windows11(), "networks": networks(), "macos": sys.platform == "darwin" and HOST_ARCH == "aarch64"}
+            "arch": HOST_ARCH, "windows11": windows11(), "networks": networks(), "ip": lan_ip(), "macos": sys.platform == "darwin" and HOST_ARCH == "aarch64"}
 
 
 def frame(data):
