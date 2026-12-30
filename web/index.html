@@ -18,7 +18,15 @@
   :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem }
   dialog { width: min(640px, 100vw - 24px); box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px }
-  form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px }
+  form, .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px }
+  fieldset { border: 0; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px }
+  legend { padding: 0 0 6px }
+  .choice { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; cursor: pointer; grid-template-columns: auto 1fr; align-items: center; column-gap: 10px }
+  .choice:has(:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent) }
+  .choice:has(:focus-visible), .pick:has(:focus-visible) { outline: 3px solid var(--accent); outline-offset: 2px }
+  .choice input { width: auto; min-height: 0; grid-row: span 2 }
+  .pick { display: inline-block; margin-top: 8px } .pick input { position: absolute; opacity: 0; width: 1px; min-height: 0; height: 1px; padding: 0 }
+  progress { width: 100%; accent-color: var(--accent) } .note { margin: 0 } a { color: var(--accent) } a.main { color: light-dark(#fff, #10202f) }
   label { display: grid; gap: 2px } .wide { grid-column: 1 / -1 }
   input, select { font: inherit; padding: 8px; min-height: 44px; width: 100%; box-sizing: border-box }
   small { opacity: .75 } details { padding: 4px 0 } details label { margin-top: 10px }
@@ -31,23 +39,33 @@
 <dialog id="dialog" aria-labelledby="title">
   <form id="form">
     <h2 id="title" class="wide"></h2>
-    <label>ชื่อ<input name="name" required pattern="[a-z0-9][a-z0-9\-]{0,30}" autocapitalize="none" autocomplete="off"><small>a-z 0-9 และ -</small></label>
-    <label>ระบบปฏิบัติการ<select name="os">
+    <fieldset class="wide" id="choices"><legend>อยากใช้ระบบอะไร</legend></fieldset>
+    <p class="wide note" id="note"></p>
+    <div class="wide" id="filebox">
+      <label><span id="isolabel"></span><input name="iso" list="images" autocomplete="off" placeholder="ยังไม่ได้เลือกไฟล์"></label>
+      <label class="btn pick">เลือกไฟล์จากเครื่องนี้<input type="file" id="file" accept=".iso,.img,.ipsw"></label>
+      <progress id="upload" max="100" hidden aria-label="กำลังคัดลอกไฟล์"></progress>
+    </div>
+    <label data-custom>ชนิดของระบบ<select name="os">
       <option value="linux">Linux / BSD / Android</option>
       <option value="windows">Windows 10, 11, Server</option>
       <option value="legacy">รุ่นเก่า (DOS, XP, 7, ReactOS)</option>
-      <option value="macos">macOS</option></select><small id="macnote">macOS ต้องรันบน Mac ชิป M</small></label>
-    <label>RAM (MB)<input name="ram" type="number" min="16" required></label>
-    <label>CPU (คอร์)<input name="cpus" type="number" min="1" required></label>
-    <label data-create>ขนาดดิสก์สูงสุด (GB)<input name="disk" type="number" min="1" required><small>ใช้พื้นที่จริงเท่าที่มีข้อมูล</small></label>
-    <label><span id="isolabel">ไฟล์ ISO</span><input name="iso" list="images" autocomplete="off"></label>
-    <label>บูตจากอะไรก่อน<select name="boot">
-      <option value="disk">ดิสก์ (ถ้าว่างจะไปตัวถัดไป)</option><option value="cdrom">ISO</option><option value="usb">USB</option>
-      <option value="floppy">ดิสก์เก็ต</option><option value="net">เครือข่าย (PXE)</option><option value="recovery">macOS Recovery</option></select></label>
-    <label data-qemu>เฟิร์มแวร์<select name="firmware">
-      <option value="uefi">UEFI</option><option value="secure">UEFI + Secure Boot</option><option value="bios">BIOS (Legacy)</option></select></label>
-    <p class="wide" style="margin:0"><small>ใส่ชื่อไฟล์ใน <code id="dir"></code> หรือที่อยู่เต็มของไฟล์บนเครื่องที่รันโปรแกรมนี้</small></p>
-    <details class="wide" data-qemu><summary>วิธีบูตอื่นและตัวเลือกเพิ่มเติม</summary>
+      <option value="macos">macOS</option></select></label>
+    <details class="wide" id="more"><summary>ปรับแต่ง (ไม่จำเป็น)</summary>
+     <div class="grid">
+      <label>ชื่อ<input name="name" required pattern="[a-z0-9][a-z0-9\-]{0,30}" autocapitalize="none" autocomplete="off"><small>a-z 0-9 และ -</small></label>
+      <label>RAM (MB)<input name="ram" type="number" min="16" required></label>
+      <label>CPU (คอร์)<input name="cpus" type="number" min="1" required></label>
+      <label data-create>ขนาดดิสก์สูงสุด (GB)<input name="disk" type="number" min="1" required><small>ใช้พื้นที่จริงเท่าที่มีข้อมูล</small></label>
+      <label>บูตจากอะไรก่อน<select name="boot">
+        <option value="disk">ดิสก์ (ถ้าว่างจะไปตัวถัดไป)</option><option value="cdrom">ISO</option><option value="usb">USB</option>
+        <option value="floppy">ดิสก์เก็ต</option><option value="net">เครือข่าย (PXE)</option><option value="recovery">macOS Recovery</option></select></label>
+      <label data-qemu>เฟิร์มแวร์<select name="firmware">
+        <option value="uefi">UEFI</option><option value="secure">UEFI + Secure Boot</option><option value="bios">BIOS (Legacy)</option></select></label>
+     </div>
+     <details data-qemu><summary>วิธีบูตอื่น</summary>
+      <p><small>ใส่ชื่อไฟล์ใน <code id="dir"></code> หรือที่อยู่เต็มของไฟล์บนเครื่องที่รันโปรแกรมนี้</small></p>
+      <div class="grid">
       <label data-create>สถาปัตยกรรม<select name="arch"><option value="x86_64">x86-64 (Intel/AMD)</option><option value="aarch64">ARM64</option></select><small>ถ้าไม่ตรงกับเครื่องจริงจะช้ามาก</small></label>
       <label data-create>นำเข้าดิสก์เดิม<input name="source" list="images" autocomplete="off"><small>qcow2, vmdk, vhdx, vdi, img โดยคัดลอกมา ไม่แตะต้นฉบับ</small></label>
       <label>อิมเมจ USB หรือแฟลชไดรฟ์จริง<input name="usb" list="images" autocomplete="off"><small>เช่น /dev/sdb สิ่งที่ VM เขียนลง USB จะหายเมื่อปิด</small></label>
@@ -56,9 +74,11 @@
       <label>Linux kernel<input name="kernel" list="images" autocomplete="off"></label>
       <label>initrd<input name="initrd" list="images" autocomplete="off"></label>
       <label>พารามิเตอร์ kernel<input name="append" autocomplete="off"></label>
+      </div>
+     </details>
     </details>
     <p role="alert" class="wide" id="formerror"></p>
-    <div class="row wide"><button class="main" id="save">บันทึก</button><button type="button" id="cancel">ยกเลิก</button></div>
+    <div class="row wide"><button class="main" id="save"></button><button type="button" id="cancel">ยกเลิก</button></div>
   </form>
 </dialog>
 <datalist id="images"></datalist>
@@ -66,10 +86,18 @@
 <script type="module">
 const $ = id => document.getElementById(id), form = $('form'), f = form.elements;
 const OS = { linux: 'Linux/BSD', windows: 'Windows', legacy: 'OS รุ่นเก่า', macos: 'macOS' };
-const STATE = { running: 'กำลังทำงาน', stopped: 'ปิดอยู่', creating: 'กำลังสร้าง' };
+const STATE = { running: 'กำลังทำงาน', stopped: 'ปิดอยู่', creating: 'กำลังเตรียม' };
 // RAM, CPU, ดิสก์ และเฟิร์มแวร์เริ่มต้นของแต่ละ OS
-const DEFAULTS = { linux: [1024, 2, 20, 'uefi'], windows: [4096, 2, 64, 'uefi'], legacy: [512, 1, 10, 'bios'], macos: [4096, 4, 60, 'uefi'] };
-let data = { vms: [] }, editing = null, last = '';
+const DEFAULTS = { linux: [2048, 2, 20, 'uefi'], windows: [4096, 2, 64, 'uefi'], legacy: [512, 1, 10, 'bios'], macos: [4096, 4, 60, 'uefi'] };
+const CHOICES = [
+  { id: 'ubuntu', get: 'ubuntu', os: 'linux', ram: 4096, disk: 40, title: 'Ubuntu', text: 'โหลดและเปิดให้เอง (ประมาณ 6 GB)', note: 'โหลด Ubuntu 26.04 จากเว็บทางการ แล้วเปิดหน้าติดตั้งให้' },
+  { id: 'lubuntu', get: 'lubuntu', os: 'linux', ram: 2048, disk: 20, title: 'Lubuntu', text: 'เบากว่า สำหรับคอมสเปกน้อย (ประมาณ 4 GB)', note: 'โหลด Lubuntu 26.04 จากเว็บทางการ แล้วเปิดหน้าติดตั้งให้' },
+  { id: 'linux', get: 'netboot', os: 'linux', title: 'Linux และ BSD อื่น ๆ', text: 'เลือกจากเมนู เช่น Debian, Fedora', note: 'เปิดเมนู netboot.xyz ให้เลือกระบบที่ต้องการ แล้วติดตั้งผ่านอินเทอร์เน็ต' },
+  { id: 'windows', os: 'windows', title: 'Windows', text: 'ใช้ไฟล์ ISO จาก Microsoft' },
+  { id: 'macos', os: 'macos', title: 'macOS', text: 'โหลดจาก Apple ให้เอง', note: 'เลือกไฟล์ IPSW เองได้ ถ้าเว้นว่างจะโหลดรุ่นล่าสุด' },
+  { id: 'vm', os: 'linux', title: 'มีไฟล์เอง', text: 'ISO ของระบบอื่น หรือรุ่นเก่า', custom: true },
+];
+let data = { vms: [], images: [] }, editing = null, last = '', choice = null, uploading = null;
 
 async function call(path, body) {
   const r = await fetch('api/vms' + path, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -80,6 +108,12 @@ async function call(path, body) {
 async function act(name, action) {
   try { await call(`/${name}/${action}`, {}); $('error').textContent = ''; } catch (e) { $('error').textContent = e.message; }
   await refresh();
+}
+async function boot(vm) {
+  const tab = vm.get ? null : window.open('', '_blank');  // ต้องเปิดแท็บก่อนรอผล ไม่งั้นเบราว์เซอร์จะบล็อก
+  await act(vm.name, 'start');
+  const now = data.vms.find(v => v.name === vm.name);
+  if (tab) now?.screen ? tab.location = now.screen : tab.close();
 }
 function button(text, onclick, cls = '') {
   const b = document.createElement('button');
@@ -99,13 +133,24 @@ function card(vm) {
     row.append(a);
   }
   if (vm.state === 'running') row.append(button('ปิดเครื่อง', () => act(vm.name, 'shutdown')));
-  if (vm.state === 'stopped') row.append(button('เปิดเครื่อง', () => act(vm.name, 'start'), 'main'), button('ตั้งค่า', () => open(vm)),
+  if (vm.state === 'stopped') row.append(button('เปิดเครื่อง', () => boot(vm), 'main'), button('ตั้งค่า', () => open(vm)),
     button('ลบ', () => confirm(`ลบ ${vm.name} และข้อมูลในดิสก์ทั้งหมด? กู้คืนไม่ได้`) && act(vm.name, 'delete'), 'danger'));
   else row.append(button(vm.state === 'creating' ? 'ยกเลิก' : 'ปิดทันที', () => confirm('หยุดทันที? งานที่ยังไม่บันทึกจะหาย') && act(vm.name, 'kill'), 'danger'));
   el.append(h, meta);
   if (vm.slow) {
     const w = document.createElement('p');
-    w.className = 'danger'; w.textContent = 'ช้า: ไม่พบตัวเร่ง VM ของเครื่อง ดูวิธีเปิดใน README.md';
+    w.className = 'danger'; w.textContent = 'ช้า: ตัวเร่ง VM ยังไม่เปิด ปิดโปรแกรมแล้วเปิดด้วย AnyVM.bat หรือ anyvm.sh อีกครั้ง ถ้ายังช้าให้ดู README';
+    el.append(w);
+  }
+  if (vm.state === 'creating') {
+    const bar = document.createElement('progress');
+    bar.max = 100; bar.setAttribute('aria-label', 'ความคืบหน้า');
+    if (vm.progress !== null) { bar.value = vm.progress; meta.textContent = `กำลังโหลด ${vm.progress}% แล้วจะเปิดเครื่องให้เอง`; }
+    el.append(bar);
+  }
+  if (vm.failed) {
+    const w = document.createElement('p');
+    w.className = 'danger'; w.textContent = 'ไม่สำเร็จ: ' + (vm.log.trim().split('\n').pop() || 'ลองเปิดเครื่องอีกครั้ง');
     el.append(w);
   }
   el.append(row);
@@ -123,38 +168,100 @@ async function refresh() {
   const opened = new Set([...document.querySelectorAll('#list details[open]')].map(d => d.dataset.vm));
   $('list').replaceChildren(...data.vms.map(card));
   document.querySelectorAll('#list details').forEach(d => d.open = opened.has(d.dataset.vm));
-  if (!data.vms.length) $('list').textContent = 'ยังไม่มี VM กด "สร้าง VM" เพื่อเริ่ม';
+  if (!data.vms.length) $('list').textContent = 'ยังไม่มี VM กด "สร้าง VM" แล้วเลือกระบบที่อยากใช้';
   $('images').replaceChildren(...data.images.map(n => new Option(n, n)));
   $('dir').textContent = data.imagesDir;
-  f.os.querySelector('[value=macos]').disabled = !data.macos;
-  $('macnote').hidden = data.macos;
 }
 function adapt() {
   const mac = f.os.value === 'macos';
   form.querySelectorAll('[data-qemu]').forEach(e => e.hidden = mac);
-  $('isolabel').textContent = mac ? 'ไฟล์ IPSW (ว่าง = โหลดรุ่นล่าสุดจาก Apple)' : 'ไฟล์ ISO';
+  $('isolabel').textContent = mac ? 'ไฟล์ IPSW (ไม่จำเป็น)' : 'ไฟล์ ISO';
   for (const o of f.boot.options) o.disabled = mac ? !['disk', 'recovery'].includes(o.value) : o.value === 'recovery';
   if (f.boot.selectedOptions[0].disabled) f.boot.value = 'disk';
 }
+function defaults() {
+  [f.ram.value, f.cpus.value, f.disk.value, f.firmware.value] = DEFAULTS[f.os.value];
+  if (f.os.value === 'windows' && data.windows11) f.firmware.value = 'secure';
+}
+function choose(c) {
+  choice = c; f.os.value = c.os; f.arch.value = c.get ? 'x86_64' : data.arch;
+  adapt(); defaults();
+  if (c.ram) { f.ram.value = c.ram; f.disk.value = c.disk; }
+  let name = c.id, n = 2;
+  while (data.vms.some(v => v.name === name)) name = c.id + '-' + n++;
+  f.name.value = name;
+  $('filebox').hidden = !!c.get;
+  form.querySelector('[data-custom]').hidden = !c.custom;
+  $('note').textContent = c.note || (c.custom ? 'เลือกไฟล์ ISO แล้วบอกชนิดของระบบ' : '');
+  if (c.id === 'windows') {
+    const a = document.createElement('a');
+    a.href = 'https://www.microsoft.com/software-download/' + (data.windows11 ? 'windows11' : 'windows10ISO');
+    a.target = '_blank'; a.rel = 'noopener'; a.textContent = 'โหลด ISO จาก Microsoft';
+    $('note').append(a, data.windows11 ? ' แล้วเลือกไฟล์ด้านล่าง' : ' แล้วเลือกไฟล์ด้านล่าง เครื่องนี้ลง Windows 10 ได้ ส่วน Windows 11 ต้องรัน AnyVM บน Linux หรือ WSL2');
+  }
+}
 function open(vm) {
-  editing = vm; form.reset(); $('formerror').textContent = '';
+  editing = vm; choice = null; form.reset(); $('formerror').textContent = ''; $('note').textContent = '';
   $('title').textContent = vm ? 'ตั้งค่า ' + vm.name : 'สร้าง VM';
-  f.name.disabled = f.os.disabled = !!vm;
+  $('save').textContent = vm ? 'บันทึก' : 'สร้างและเปิดเครื่อง';
+  f.name.disabled = !!vm; $('more').open = !!vm; $('choices').hidden = !!vm; $('filebox').hidden = false;
   form.querySelectorAll('[data-create]').forEach(e => e.style.display = vm ? 'none' : '');
-  f.arch.value = data.arch;
-  if (vm) for (const [k, v] of Object.entries(vm)) if (f[k]) f[k].value = v;
-  adapt();
-  if (!vm) defaults();
+  if (vm) {
+    form.querySelector('[data-custom]').hidden = true;
+    for (const [k, v] of Object.entries(vm)) if (f[k]) f[k].value = v;
+    adapt();
+  } else {
+    // ตัวเลือกที่โหลดให้เองเป็นรุ่น Intel/AMD จึงไม่แสดงบนเครื่อง ARM
+    const list = CHOICES.filter(c => c.id === 'macos' ? data.macos : !c.get || data.arch === 'x86_64');
+    $('choices').replaceChildren($('choices').firstElementChild, ...list.map(c => {
+      const l = document.createElement('label'), i = document.createElement('input'), b = document.createElement('strong'), t = document.createElement('small');
+      l.className = 'choice'; i.type = 'radio'; i.name = 'choice'; i.value = c.id; i.onchange = () => choose(c);
+      b.textContent = c.title; t.textContent = c.text; l.append(i, b, t);
+      return l;
+    }));
+    $('choices').querySelector('input').checked = true;
+    choose(list[0]);
+  }
   $('dialog').showModal();
 }
-function defaults() { [f.ram.value, f.cpus.value, f.disk.value, f.firmware.value] = DEFAULTS[f.os.value]; }
+function upload(file) {
+  return new Promise((resolve, reject) => {
+    const x = uploading = new XMLHttpRequest(), bar = $('upload');
+    x.open('PUT', 'api/images/' + encodeURIComponent(file.name));
+    x.upload.onprogress = e => bar.value = e.loaded / e.total * 100;
+    x.onload = () => x.status === 200 ? resolve() : reject(new Error(JSON.parse(x.responseText).error));
+    x.onerror = () => reject(new Error('คัดลอกไฟล์ไม่สำเร็จ'));
+    x.onabort = () => reject(new Error(''));
+    bar.value = 0; bar.hidden = false;
+    x.send(file);
+  }).finally(() => { $('upload').hidden = true; uploading = null; });
+}
+$('file').onchange = async () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  $('formerror').textContent = ''; $('save').disabled = true; f.iso.value = '';
+  try {
+    if (!data.images.includes(file.name)) await upload(file);
+    f.iso.value = file.name;
+  } catch (e) { $('formerror').textContent = e.message; }
+  $('file').value = ''; $('save').disabled = false;
+};
 f.os.onchange = () => { adapt(); defaults(); };
 $('new').onclick = () => open(null);
 $('cancel').onclick = () => $('dialog').close();
+$('dialog').onclose = () => uploading?.abort();
+// ช่องที่กรอกผิดอาจอยู่ในส่วนที่พับไว้
+form.addEventListener('invalid', () => $('more').open = true, true);
 form.onsubmit = async e => {
-  e.preventDefault(); $('save').disabled = true;
+  e.preventDefault(); $('formerror').textContent = '';
+  if (choice && !choice.get && choice.os !== 'macos' && !['iso', 'source', 'usb', 'floppy', 'netboot', 'kernel'].some(k => f[k].value)) {
+    $('formerror').textContent = 'เลือกไฟล์ ISO ก่อน'; return;
+  }
+  $('save').disabled = true;
+  const body = { ...Object.fromEntries(new FormData(form)), name: f.name.value, ...(choice && { start: true, get: choice.get || '' }) };
+  if (choice?.get) body.iso = '';
   try {
-    await call(editing ? `/${editing.name}/edit` : '', Object.fromEntries(new FormData(form)));
+    await call(editing ? `/${editing.name}/edit` : '', body);
     $('dialog').close();
   } catch (err) { $('formerror').textContent = err.message; }
   $('save').disabled = false;

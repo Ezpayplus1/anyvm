@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AnyVM: สร้างและเปิด VM ทุก OS ผ่านเบราว์เซอร์ โดยใช้ QEMU (และ Tart สำหรับ macOS บน Mac ชิป M)"""
 import argparse, base64, hashlib, hmac, http.server, json, os, platform, re, secrets, shutil
-import signal, socket, struct, subprocess, sys, threading, time, urllib.parse, webbrowser
+import signal, socket, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, webbrowser
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -11,7 +11,13 @@ OSES = ("linux", "windows", "legacy", "macos")
 FIRMWARE = ("bios", "uefi", "secure")
 BOOT = ("disk", "cdrom", "usb", "floppy", "net", "recovery")
 FILES = ("iso", "usb", "floppy", "kernel", "initrd")
-running = {}  # name -> {"p": Popen, "kind": "run" | "create", "port", "password", "tpm"}
+# OS ที่โหลดให้เอง: ไฟล์ checksum ทางการ และชื่อไฟล์ในนั้น (มีหลายรุ่นจะเลือกรุ่นล่าสุด)
+CATALOG = {
+    "ubuntu": ("https://releases.ubuntu.com/26.04/SHA256SUMS", r"ubuntu-[\d.]+-desktop-amd64\.iso"),
+    "lubuntu": ("https://cdimage.ubuntu.com/lubuntu/releases/26.04/release/SHA256SUMS", r"lubuntu-[\d.]+-desktop-amd64\.iso"),
+    "netboot": ("https://github.com/netbootxyz/netboot.xyz/releases/latest/download/netboot.xyz-sha256-checksums.txt", r"netboot\.xyz\.iso"),
+}
+running = {}  # name -> {"p": Popen, "kind": "run" | "create", "port", "password", "get"}
 lock = threading.RLock()
 
 if sys.platform == "win32":  # ตัวติดตั้ง QEMU บน Windows ไม่เพิ่ม PATH ให้
@@ -34,12 +40,14 @@ QEMU_HINT = "ติดตั้ง QEMU ก่อน (ดูวิธีใน R
 
 def validate(raw):
     """ตรวจค่าจากฟอร์ม แล้วคืนเฉพาะช่องที่รู้จัก"""
-    vm = {k: str(raw.get(k) or "").strip() for k in ("name", "os", "arch", "firmware", "boot", "source", "netboot", "append", *FILES)}
+    vm = {k: str(raw.get(k) or "").strip() for k in ("name", "os", "arch", "firmware", "boot", "source", "netboot", "append", "get", *FILES)}
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", vm["name"]):
         raise UserError("ชื่อใช้ได้เฉพาะ a-z 0-9 และ - ยาวไม่เกิน 31 ตัว")
     for key, allowed in (("os", OSES), ("arch", ("x86_64", "aarch64")), ("firmware", FIRMWARE), ("boot", BOOT)):
         if vm[key] not in allowed:
             raise UserError(f"ค่า {key} ไม่ถูกต้อง")
+    if vm["get"] and vm["get"] not in CATALOG:
+        raise UserError("ไม่รู้จัก OS ที่ให้โหลด")
     for key, low, high in (("cpus", 1, 256), ("ram", 16, 1 << 20), ("disk", 1, 1 << 16)):
         try:
             vm[key] = int(raw.get(key))
@@ -229,17 +237,83 @@ def create(raw):
     p = spawn(argv, d / "log.txt")
     running[vm["name"]] = {"p": p, "kind": "create"}
 
-    def finish():  # ดิสก์ที่แปลงไม่เสร็จจะไม่ถูกนำไปใช้
-        if p.wait() == 0 and (d / "disk.tmp").exists():
+    def done():  # ดิสก์ที่แปลงไม่เสร็จจะไม่ถูกนำไปใช้
+        if (d / "disk.tmp").exists():
             (d / "disk.tmp").replace(d / "disk.qcow2")
-    threading.Thread(target=finish, daemon=True).start()
+        if raw.get("start"):
+            start(vm["name"])
+    after(p, d, done)
+
+
+def after(p, d, done):
+    """เรียก done() เมื่องานเบื้องหลังสำเร็จ ข้อผิดพลาดไปอยู่ในบันทึกของ VM"""
+    def wait():
+        if p.wait() == 0:
+            with lock:
+                try:
+                    done()
+                except (UserError, OSError) as e:
+                    with open(d / "log.txt", "a", encoding="utf-8") as log:
+                        log.write(f"\n{e}\n")
+    threading.Thread(target=wait, daemon=True).start()
+
+
+def fetch(key, dest):
+    """โหลด ISO ทางการ ต่อจากเดิมได้ถ้าเน็ตหลุด และตรวจ checksum ก่อนใช้"""
+    sums, pattern = CATALOG[key]
+    with urllib.request.urlopen(sums, timeout=60) as r:
+        found = re.findall(rf"^([0-9a-f]{{64}}) [ *]({pattern})$", r.read().decode(), re.M)
+    if not found:
+        sys.exit("ไม่พบไฟล์ให้โหลดบนเว็บทางการ")
+    digest, name = max(found, key=lambda f: [int(n) for n in re.findall(r"\d+", f[1])])
+    part, tries, shown = Path(dest + ".part"), 0, -1
+    say("กำลังโหลด", name)
+    while True:
+        have = part.stat().st_size if part.exists() else 0
+        request = urllib.request.Request(sums.rsplit("/", 1)[0] + "/" + name, headers={"Range": f"bytes={have}-"})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as r:
+                if r.status != 206:
+                    have = 0
+                total = have + int(r.headers["Content-Length"])
+                if shutil.disk_usage(part.parent).free < total - have:
+                    sys.exit(f"พื้นที่ว่างไม่พอ ต้องการอีก {(total - have) / 1e9:.1f} GB")
+                with open(part, "ab" if have else "wb") as out:
+                    while data := r.read(1 << 20):
+                        out.write(data)
+                        have += len(data)
+                        tries = 0
+                        if have * 100 // total != shown:
+                            shown = have * 100 // total
+                            say(f"{shown}%")
+            if have >= total:
+                break
+        except urllib.error.HTTPError as e:
+            if e.code == 416:  # โหลดครบแล้วตั้งแต่รอบก่อน
+                break
+            say(e)
+        except OSError as e:
+            say(e)
+        tries += 1
+        if tries > 5:
+            sys.exit("โหลดไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วกดเปิดเครื่องเพื่อโหลดต่อ")
+        time.sleep(2 * tries)
+    say("กำลังตรวจความถูกต้องของไฟล์")
+    actual = hashlib.sha256()
+    with open(part, "rb") as f:
+        while data := f.read(1 << 20):
+            actual.update(data)
+    if actual.hexdigest() != digest:
+        part.unlink()
+        sys.exit("ไฟล์ที่โหลดเสียหาย กดเปิดเครื่องเพื่อโหลดใหม่")
+    part.replace(dest)
 
 
 def edit(name, raw):
     old = load(name)
     if alive(name):
         raise UserError("ปิด VM ก่อนแก้ไข")
-    vm = validate({**raw, **{k: old[k] for k in ("name", "os", "arch", "disk")}, "source": ""})
+    vm = validate({**raw, **{k: old[k] for k in ("name", "os", "arch", "disk")}, "source": "", "get": "" if raw.get("iso") else old.get("get", "")})
     save(vm)
 
 
@@ -261,6 +335,18 @@ def start(name):
     vm, d = load(name), HOME / name
     if alive(name):
         raise UserError("VM นี้กำลังทำงานอยู่")
+    if vm.get("get"):
+        iso = HOME / "images" / (vm["get"] + ".iso")
+        if not iso.exists():
+            if any(e.get("get") == vm["get"] and alive(n) for n, e in running.items()):
+                raise UserError("VM อีกตัวกำลังโหลดไฟล์นี้อยู่ รอให้เสร็จแล้วกดเปิดเครื่อง")
+            p = spawn([sys.executable, str(HERE / "anyvm.py"), "--fetch", vm["get"], str(iso)], d / "log.txt")
+            running[name] = {"p": p, "kind": "create", "get": vm["get"]}
+            return after(p, d, lambda: start(name))
+        vm["iso"], vm["get"] = str(iso), ""
+        save(vm)
+    if vm["iso"] and not Path(vm["iso"]).exists():
+        vm["iso"] = ""  # ลบ ISO ทิ้งหลังติดตั้งแล้วก็ยังเปิด VM ได้
     if vm["os"] == "macos":
         tart, target = need("tart", "ติดตั้งด้วย brew install openai/tools/tart"), "anyvm-" + name
         done = subprocess.run([tart, "set", target, "--cpu", str(vm["cpus"]), "--memory", str(vm["ram"])], capture_output=True, text=True)
@@ -285,6 +371,19 @@ def start(name):
             time.sleep(0.1)
     p = spawn(argv, d / "log.txt")
     running[name] = {"p": p, "kind": "run", "port": port, "password": password}
+    if vm["os"] == "windows" and vm["iso"] and (d / "disk.qcow2").stat().st_size < 1 << 20:
+        threading.Thread(target=press_any_key, args=(p,), daemon=True).start()
+
+
+def press_any_key(p):
+    """ตอบ "Press any key to boot from CD" ของตัวติดตั้ง Windows แทนผู้ใช้ ในการเปิดครั้งแรก"""
+    for _ in range(15):
+        time.sleep(1)
+        try:
+            p.stdin.write(b"sendkey spc\n")
+            p.stdin.flush()
+        except (OSError, ValueError):
+            return
 
 
 def stop(name, force):
@@ -295,6 +394,7 @@ def stop(name, force):
         if not force:
             raise UserError("กำลังสร้างอยู่")
         entry["p"].terminate()
+        running.pop(name)
     elif load(name)["os"] == "macos":  # tart: SIGUSR2 = ขอให้ guest ปิดตัว, SIGINT = ปิดทันที
         entry["p"].send_signal(signal.SIGINT if force else signal.SIGUSR2)
     else:
@@ -314,6 +414,8 @@ def delete(name):
         if done.returncode and "does not exist" not in done.stderr:
             raise UserError(done.stderr.strip())
     shutil.rmtree(HOME / name)
+    if vm.get("get") and not any(e.get("get") == vm["get"] and alive(n) for n, e in running.items()):
+        (HOME / "images" / (vm["get"] + ".iso.part")).unlink(missing_ok=True)
     running.pop(name, None)
 
 
@@ -330,6 +432,14 @@ def screen(name):
     return entry["port"], entry["password"]
 
 
+def windows11():
+    """เครื่องนี้จำลอง TPM และ Secure Boot ที่ Windows 11 ต้องการได้ไหม"""
+    try:
+        return bool(shutil.which("swtpm") and find_firmware({"arch": "x86_64", "firmware": "secure"}, HERE))
+    except UserError:
+        return False
+
+
 def listing():
     vms = []
     for path in sorted(HOME.glob("*/vm.json")):
@@ -337,6 +447,9 @@ def listing():
         log = path.parent / "log.txt"
         vm["state"] = {"create": "creating", "run": "running"}[entry["kind"]] if entry else "stopped"
         vm["log"] = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log.read_text("utf-8", "replace")[-1500:]) if log.exists() else ""
+        vm["failed"] = path.parent.name in running and not entry and running[path.parent.name]["p"].returncode != 0
+        percent = re.findall(r"^(\d+)%", vm["log"], re.M)
+        vm["progress"] = int(percent[-1]) if entry and entry["kind"] == "create" and percent else None
         vm["slow"] = vm["state"] == "running" and "failed to initialize" in vm["log"]  # QEMU หาตัวเร่งไม่เจอ
         view = screen(vm["name"])
         if view:
@@ -344,8 +457,8 @@ def listing():
             vm["screen"] = "novnc/vnc.html?" + urllib.parse.urlencode({"path": "../vnc/" + vm["name"], "autoconnect": 1, "resize": "scale"}) + "#password=" + view[1]
         vms.append(vm)
     images = HOME / "images"
-    return {"vms": vms, "images": sorted(p.name for p in images.iterdir() if p.is_file()), "imagesDir": str(images),
-            "arch": HOST_ARCH, "macos": sys.platform == "darwin" and HOST_ARCH == "aarch64"}
+    return {"vms": vms, "images": sorted(p.name for p in images.iterdir() if p.is_file() and p.suffix != ".part"), "imagesDir": str(images),
+            "arch": HOST_ARCH, "windows11": windows11(), "macos": sys.platform == "darwin" and HOST_ARCH == "aarch64"}
 
 
 def frame(data):
@@ -445,6 +558,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except (OSError, ValueError) as e:
             self.reply(500, {"error": f"ผิดพลาด: {e}"})
 
+    def do_PUT(self):
+        """รับไฟล์อิมเมจจากเบราว์เซอร์ไปไว้ใน images"""
+        if not self.authorized():
+            return
+        name = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path.removeprefix("/api/images/"))
+        if not re.fullmatch(r"\w[\w .()+-]{0,150}", name) or name.endswith((".part", ".", " ")):
+            return self.reply(400, {"error": "ชื่อไฟล์มีอักขระที่ใช้ไม่ได้ เปลี่ยนชื่อไฟล์ก่อน"})
+        dest = HOME / "images" / name
+        part = dest.with_name(f"{name}.{secrets.token_hex(4)}.part")
+        try:
+            left = int(self.headers.get("Content-Length") or 0)
+            if dest.exists():
+                raise UserError("มีไฟล์ชื่อนี้อยู่แล้ว")
+            if shutil.disk_usage(dest.parent).free < left:
+                raise UserError("พื้นที่ว่างในเครื่องไม่พอ")
+            with open(part, "xb") as out:
+                while left > 0 and (data := self.rfile.read(min(left, 1 << 20))):
+                    out.write(data)
+                    left -= len(data)
+            if left:
+                raise UserError("อัปโหลดไม่ครบ")
+            part.replace(dest)
+            self.reply(200, {})
+        except UserError as e:
+            self.reply(400, {"error": str(e)})
+        except (OSError, ValueError) as e:
+            self.reply(500, {"error": f"ผิดพลาด: {e}"})
+        finally:
+            part.unlink(missing_ok=True)
+
     def tunnel(self, name):
         """ส่งต่อ WebSocket ของ noVNC ไปยังพอร์ต VNC ในเครื่อง"""
         key = self.headers.get("Sec-WebSocket-Key")
@@ -533,8 +676,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--port", type=int, default=8006)
     ap.add_argument("--no-browser", action="store_true", help="ไม่ต้องเปิดเบราว์เซอร์ให้")
+    ap.add_argument("--fetch", nargs=2, help=argparse.SUPPRESS)  # โปรแกรมเรียกตัวเองเพื่อโหลด ISO
     opt = ap.parse_args()
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    if opt.fetch:
+        return fetch(*opt.fetch)
     (HOME / "images").mkdir(parents=True, exist_ok=True)
     os.chmod(HOME, 0o700)
     token = HOME / "token"

@@ -1,5 +1,5 @@
 """python3 -m unittest: ไม่ต้องมี QEMU หรือ Mac"""
-import http.client, io, json, os, sys, tempfile, threading, time, unittest
+import hashlib, http.client, http.server, io, json, os, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -111,11 +111,68 @@ class Web(unittest.TestCase):
         self.assertEqual(r.status, 303)
         self.assertEqual(self.ask("GET", "/api/vms", Cookie=r.getheader("Set-Cookie").split(";")[0]).status, 200)
 
+    def test_upload(self):
+        ok = {"Cookie": "anyvm=secret"}
+        self.assertEqual(self.ask("PUT", "/api/images/a.iso", b"x").status, 401)
+        self.assertEqual(self.ask("PUT", "/api/images/a%20b.iso", b"data", **ok).status, 200)
+        self.assertEqual((anyvm.HOME / "images" / "a b.iso").read_bytes(), b"data")
+        for bad in ("a%20b.iso", "..%2Ftoken", ".hidden", "x.part", "C%3A.iso", ""):
+            self.assertEqual(self.ask("PUT", "/api/images/" + bad, b"y", **ok).status, 400, bad)
+        self.assertEqual((anyvm.HOME / "images" / "a b.iso").read_bytes(), b"data")
+
     def test_cross_site(self):
         ok = {"Cookie": "anyvm=secret"}
         self.assertEqual(self.ask("POST", "/api/vms", json.dumps(BASE), Content_Type="text/plain", **ok).status, 415)
         self.assertEqual(self.ask("GET", "/vnc/t", Sec_WebSocket_Key="x", Origin="http://evil.example", **ok).status, 403)
         self.assertEqual(self.ask("GET", "/../anyvm.py", **ok).status, 404)
+
+
+class Fetch(unittest.TestCase):
+    DATA = os.urandom(3 << 20)
+
+    def run_fetch(self, digest):
+        test = self
+
+        class Flaky(http.server.BaseHTTPRequestHandler):
+            """ส่งครึ่งแรกแล้วตัดสาย ครั้งต่อไปต้องขอต่อจากเดิม"""
+            def do_GET(self):
+                if self.path.endswith("SUMS"):
+                    body = f"{'0' * 64} *os-1.9.iso\n{digest} *os-1.10.iso\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    return self.wfile.write(body)
+                begin = int(self.headers["Range"][6:-1])
+                test.asked.append((self.path, begin))
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(test.DATA) - begin))
+                self.end_headers()
+                self.wfile.write(test.DATA[begin:] if begin else test.DATA[:2 << 20])
+
+            def log_message(self, *args):
+                pass
+        self.asked = []
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Flaky)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        dest = str(anyvm.HOME / "images" / "os.iso")
+        with mock.patch.dict(anyvm.CATALOG, {"os": (f"http://127.0.0.1:{server.server_port}/SUMS", r"os-[\d.]+\.iso")}), \
+                mock.patch.object(anyvm.time, "sleep"), mock.patch.object(anyvm, "say"), \
+                mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1"}):
+            anyvm.fetch("os", dest)
+        return Path(dest)
+
+    def test_resume_and_newest(self):
+        dest = self.run_fetch(hashlib.sha256(self.DATA).hexdigest())
+        self.assertEqual(dest.read_bytes(), self.DATA)
+        self.assertEqual(self.asked, [("/os-1.10.iso", 0), ("/os-1.10.iso", 2 << 20)])
+        dest.unlink()
+
+    def test_corrupt_file_is_removed(self):
+        with self.assertRaises(SystemExit):
+            self.run_fetch("1" * 64)
+        self.assertEqual([p.name for p in (anyvm.HOME / "images").glob("os.iso*")], [])
 
 
 class Frames(unittest.TestCase):
