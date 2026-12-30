@@ -60,6 +60,7 @@
       <label>บูตจากอะไรก่อน<select name="boot">
         <option value="disk">ดิสก์ (ถ้าว่างจะไปตัวถัดไป)</option><option value="cdrom">ISO</option><option value="usb">USB</option>
         <option value="floppy">ดิสก์เก็ต</option><option value="net">เครือข่าย (PXE)</option><option value="recovery">macOS Recovery</option></select></label>
+      <label data-qemu>อินเทอร์เน็ต<select name="net"></select><small id="nethelp"></small></label>
       <label data-qemu>เฟิร์มแวร์<select name="firmware">
         <option value="uefi">UEFI</option><option value="secure">UEFI + Secure Boot</option><option value="bios">BIOS (Legacy)</option></select></label>
      </div>
@@ -201,7 +202,10 @@ function choose(c) {
   }
 }
 function open(vm) {
-  editing = vm; choice = null; form.reset(); $('formerror').textContent = ''; $('note').textContent = '';
+  editing = vm; choice = null;
+  f.net.replaceChildren(new Option('แชร์เน็ตจากคอม (ใช้ได้ทันที)', ''), ...data.networks.map(n => new Option('วงเดียวกับคอม: ' + n, n)));
+  $('nethelp').textContent = data.networks.length ? 'วงเดียวกับคอม = VM ได้ IP ของตัวเองในวง LAN' : 'ถ้าอยากให้ VM อยู่วง LAN เดียวกับคอม ให้เปิด lan-windows.bat หรือ lan-linux.sh ก่อนหนึ่งครั้ง (ต้องต่อสายแลน)';
+  form.reset(); $('formerror').textContent = ''; $('note').textContent = '';
   $('title').textContent = vm ? 'ตั้งค่า ' + vm.name : 'สร้าง VM';
   $('save').textContent = vm ? 'บันทึก' : 'สร้างและเปิดเครื่อง';
   f.name.disabled = !!vm; $('more').open = !!vm; $('choices').hidden = !!vm; $('filebox').hidden = false;

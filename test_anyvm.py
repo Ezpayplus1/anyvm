@@ -38,6 +38,16 @@ class Args(unittest.TestCase):
         self.assertIn("-machine pc ", self.args(os="legacy"))
         self.assertIn("-machine virt ", self.args(arch="aarch64", firmware="uefi"))
 
+    def test_same_network_as_host(self):
+        with mock.patch.object(anyvm, "networks", lambda: ["br0"]):
+            for system, expected in (("linux", "bridge,id=net,br=br0"), ("win32", "tap,id=net,ifname=br0")):
+                with mock.patch.object(anyvm.sys, "platform", system):
+                    self.assertIn(expected, self.args(net="br0"))
+            for bad in ({"net": "eth0"}, {"net": "br0", "netboot": "http://x/a"}):
+                with self.assertRaises(anyvm.UserError):
+                    anyvm.validate({**BASE, **bad})
+        self.assertIn("-netdev user,id=net", self.args())
+
     def test_windows_host(self):
         with mock.patch.object(anyvm.sys, "platform", "win32"), mock.patch.object(anyvm, "HOST_ARCH", "x86_64"):
             args = self.args()

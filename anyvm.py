@@ -38,14 +38,45 @@ def need(program, hint):
 QEMU_HINT = "ติดตั้ง QEMU ก่อน (ดูวิธีใน README.md)"
 
 
+def networks():
+    """ชื่อเครือข่ายที่ VM ต่อเข้าวง LAN เดียวกับคอมได้: bridge บน Linux, การ์ด TAP บน Windows"""
+    if sys.platform == "linux":  # virbr/docker/br-<hex> เป็นวงภายในของโปรแกรมอื่น ไม่ใช่ LAN
+        return sorted(p.parent.name for p in Path("/sys/class/net").glob("*/bridge")
+                      if not re.match(r"virbr|docker|lxc|br-[0-9a-f]{12}$", p.parent.name))
+    found = []
+    if sys.platform == "win32":
+        import winreg
+        group = r"SYSTEM\CurrentControlSet\Control\{}\{{4D36E972-E325-11CE-BFC1-08002BE10318}}"
+
+        def read(path, value):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                    return winreg.QueryValueEx(key, value)[0]
+            except OSError:
+                return ""
+        for i in range(200):
+            card = group.format("Class") + f"\\{i:04}"
+            if "tap0901" in read(card, "ComponentId").lower():
+                found.append(read(group.format("Network") + "\\" + read(card, "NetCfgInstanceId") + r"\Connection", "Name"))
+    return sorted(filter(None, found))
+
+
+def new_mac():
+    return "52:54:00:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(3))
+
+
 def validate(raw):
     """ตรวจค่าจากฟอร์ม แล้วคืนเฉพาะช่องที่รู้จัก"""
-    vm = {k: str(raw.get(k) or "").strip() for k in ("name", "os", "arch", "firmware", "boot", "source", "netboot", "append", "get", *FILES)}
+    vm = {k: str(raw.get(k) or "").strip() for k in ("name", "os", "arch", "firmware", "boot", "source", "netboot", "append", "get", "net", *FILES)}
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", vm["name"]):
         raise UserError("ชื่อใช้ได้เฉพาะ a-z 0-9 และ - ยาวไม่เกิน 31 ตัว")
     for key, allowed in (("os", OSES), ("arch", ("x86_64", "aarch64")), ("firmware", FIRMWARE), ("boot", BOOT)):
         if vm[key] not in allowed:
             raise UserError(f"ค่า {key} ไม่ถูกต้อง")
+    if vm["net"] and vm["net"] not in networks():
+        raise UserError(f"ไม่พบเครือข่าย {vm['net']} ในเครื่องนี้")
+    if vm["net"] and vm["netboot"]:
+        raise UserError("ไฟล์บูตเครือข่ายใช้กับเน็ตแบบวงเดียวกับคอมไม่ได้ VM จะใช้เซิร์ฟเวอร์ PXE ในวง LAN แทน")
     if vm["get"] and vm["get"] not in CATALOG:
         raise UserError("ไม่รู้จัก OS ที่ให้โหลด")
     for key, low, high in (("cpus", 1, 256), ("ram", 16, 1 << 20), ("disk", 1, 1 << 16)):
@@ -195,12 +226,14 @@ def qemu_args(vm, port, tpm=False):
                  "-device", "floppy,drive=fd", "-global", f"isa-fdc.bootindexA={index['floppy']}"]
 
     net = "user,id=net"
-    if vm["netboot"].startswith("http"):
+    if vm.get("net"):
+        net = f"tap,id=net,ifname={q(vm['net'])}" if sys.platform == "win32" else f"bridge,id=net,br={q(vm['net'])}"
+    elif vm["netboot"].startswith("http"):
         net += f",bootfile={q(vm['netboot'])}"
     elif vm["netboot"]:
         net += f",tftp={q(Path(vm['netboot']).parent)},bootfile={q(Path(vm['netboot']).name)}"
     nic = "rtl8139" if os_ == "legacy" else "e1000e" if os_ == "windows" and x86 else "virtio-net-pci"
-    args += ["-netdev", net, "-device", f"{nic},netdev=net,bootindex={index['net']}"]
+    args += ["-netdev", net, "-device", f"{nic},netdev=net,bootindex={index['net']}" + (f",mac={vm['mac']}" if vm.get("mac") else "")]
 
     if vm["kernel"]:
         args += ["-kernel", vm["kernel"]]
@@ -223,6 +256,7 @@ def alive(name):
 
 def create(raw):
     vm = validate(raw)
+    vm["mac"] = new_mac()  # ถ้าซ้ำกันในวง LAN เดียวกันจะแย่ง IP กัน
     d = HOME / vm["name"]
     if vm["name"] == "images" or d.exists():
         raise UserError("มีชื่อนี้อยู่แล้ว")
@@ -314,6 +348,7 @@ def edit(name, raw):
     if alive(name):
         raise UserError("ปิด VM ก่อนแก้ไข")
     vm = validate({**raw, **{k: old[k] for k in ("name", "os", "arch", "disk")}, "source": "", "get": "" if raw.get("iso") else old.get("get", "")})
+    vm["mac"] = old.get("mac") or new_mac()
     save(vm)
 
 
@@ -458,7 +493,7 @@ def listing():
         vms.append(vm)
     images = HOME / "images"
     return {"vms": vms, "images": sorted(p.name for p in images.iterdir() if p.is_file() and p.suffix != ".part"), "imagesDir": str(images),
-            "arch": HOST_ARCH, "windows11": windows11(), "macos": sys.platform == "darwin" and HOST_ARCH == "aarch64"}
+            "arch": HOST_ARCH, "windows11": windows11(), "networks": networks(), "macos": sys.platform == "darwin" and HOST_ARCH == "aarch64"}
 
 
 def frame(data):
