@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="th">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AnyVM</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d4d7dc, #3a3f47); --accent: light-dark(#0b5cad, #7cb8f5); --bad: light-dark(#b3261e, #ff9b93) }
+  body { font: 16px/1.6 system-ui, sans-serif; max-width: 780px; margin: 0 auto; padding: 16px }
+  header, .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center }
+  header { justify-content: space-between }
+  h1 { font-size: 1.5rem } h2 { font-size: 1.1rem; margin: 0 }
+  article { border-top: 1px solid var(--line); padding: 16px 0 }
+  .meta { opacity: .75; margin: 2px 0 10px }
+  .on { color: var(--accent) }
+  button, .btn { font: inherit; padding: 8px 14px; min-height: 44px; box-sizing: border-box; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; text-decoration: none }
+  .main { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #10202f) }
+  .danger { color: var(--bad) }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem }
+  dialog { width: min(640px, 100vw - 24px); box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px }
+  form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px }
+  label { display: grid; gap: 2px } .wide { grid-column: 1 / -1 }
+  input, select { font: inherit; padding: 8px; min-height: 44px; width: 100%; box-sizing: border-box }
+  small { opacity: .75 } details { padding: 4px 0 } details label { margin-top: 10px }
+  [role=alert] { color: var(--bad); margin: 0 } [hidden] { display: none !important }
+</style>
+<header><h1>AnyVM</h1><button class="main" id="new">สร้าง VM</button></header>
+<p role="alert" id="error"></p>
+<main id="list"></main>
+
+<dialog id="dialog" aria-labelledby="title">
+  <form id="form">
+    <h2 id="title" class="wide"></h2>
+    <label>ชื่อ<input name="name" required pattern="[a-z0-9][a-z0-9\-]{0,30}" autocapitalize="none" autocomplete="off"><small>a-z 0-9 และ -</small></label>
+    <label>ระบบปฏิบัติการ<select name="os">
+      <option value="linux">Linux / BSD / Android</option>
+      <option value="windows">Windows 10, 11, Server</option>
+      <option value="legacy">รุ่นเก่า (DOS, XP, 7, ReactOS)</option>
+      <option value="macos">macOS</option></select><small id="macnote">macOS ต้องรันบน Mac ชิป M</small></label>
+    <label>RAM (MB)<input name="ram" type="number" min="16" required></label>
+    <label>CPU (คอร์)<input name="cpus" type="number" min="1" required></label>
+    <label data-create>ขนาดดิสก์สูงสุด (GB)<input name="disk" type="number" min="1" required><small>ใช้พื้นที่จริงเท่าที่มีข้อมูล</small></label>
+    <label><span id="isolabel">ไฟล์ ISO</span><input name="iso" list="images" autocomplete="off"></label>
+    <label>บูตจากอะไรก่อน<select name="boot">
+      <option value="disk">ดิสก์ (ถ้าว่างจะไปตัวถัดไป)</option><option value="cdrom">ISO</option><option value="usb">USB</option>
+      <option value="floppy">ดิสก์เก็ต</option><option value="net">เครือข่าย (PXE)</option><option value="recovery">macOS Recovery</option></select></label>
+    <label data-qemu>เฟิร์มแวร์<select name="firmware">
+      <option value="uefi">UEFI</option><option value="secure">UEFI + Secure Boot</option><option value="bios">BIOS (Legacy)</option></select></label>
+    <p class="wide" style="margin:0"><small>ใส่ชื่อไฟล์ใน <code id="dir"></code> หรือที่อยู่เต็มของไฟล์บนเครื่องที่รันโปรแกรมนี้</small></p>
+    <details class="wide" data-qemu><summary>วิธีบูตอื่นและตัวเลือกเพิ่มเติม</summary>
+      <label data-create>สถาปัตยกรรม<select name="arch"><option value="x86_64">x86-64 (Intel/AMD)</option><option value="aarch64">ARM64</option></select><small>ถ้าไม่ตรงกับเครื่องจริงจะช้ามาก</small></label>
+      <label data-create>นำเข้าดิสก์เดิม<input name="source" list="images" autocomplete="off"><small>qcow2, vmdk, vhdx, vdi, img โดยคัดลอกมา ไม่แตะต้นฉบับ</small></label>
+      <label>อิมเมจ USB หรือแฟลชไดรฟ์จริง<input name="usb" list="images" autocomplete="off"><small>เช่น /dev/sdb สิ่งที่ VM เขียนลง USB จะหายเมื่อปิด</small></label>
+      <label>อิมเมจดิสก์เก็ต<input name="floppy" list="images" autocomplete="off"></label>
+      <label>ไฟล์บูตเครือข่าย (PXE)<input name="netboot" list="images" autocomplete="off"><small>ไฟล์ในเครื่อง หรือ URL แบบ http (URL ใช้ได้กับ BIOS)</small></label>
+      <label>Linux kernel<input name="kernel" list="images" autocomplete="off"></label>
+      <label>initrd<input name="initrd" list="images" autocomplete="off"></label>
+      <label>พารามิเตอร์ kernel<input name="append" autocomplete="off"></label>
+    </details>
+    <p role="alert" class="wide" id="formerror"></p>
+    <div class="row wide"><button class="main" id="save">บันทึก</button><button type="button" id="cancel">ยกเลิก</button></div>
+  </form>
+</dialog>
+<datalist id="images"></datalist>
+
+<script type="module">
+const $ = id => document.getElementById(id), form = $('form'), f = form.elements;
+const OS = { linux: 'Linux/BSD', windows: 'Windows', legacy: 'OS รุ่นเก่า', macos: 'macOS' };
+const STATE = { running: 'กำลังทำงาน', stopped: 'ปิดอยู่', creating: 'กำลังสร้าง' };
+// RAM, CPU, ดิสก์ และเฟิร์มแวร์เริ่มต้นของแต่ละ OS
+const DEFAULTS = { linux: [1024, 2, 20, 'uefi'], windows: [4096, 2, 64, 'uefi'], legacy: [512, 1, 10, 'bios'], macos: [4096, 4, 60, 'uefi'] };
+let data = { vms: [] }, editing = null, last = '';
+
+async function call(path, body) {
+  const r = await fetch('api/vms' + path, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const json = await r.json().catch(() => ({ error: 'ต้องเปิดด้วยลิงก์ที่มีรหัส' }));
+  if (!r.ok) throw new Error(json.error);
+  return json;
+}
+async function act(name, action) {
+  try { await call(`/${name}/${action}`, {}); $('error').textContent = ''; } catch (e) { $('error').textContent = e.message; }
+  await refresh();
+}
+function button(text, onclick, cls = '') {
+  const b = document.createElement('button');
+  b.textContent = text; b.onclick = onclick; b.className = cls;
+  return b;
+}
+function card(vm) {
+  const el = document.createElement('article'), row = document.createElement('div');
+  const h = document.createElement('h2'), meta = document.createElement('p');
+  h.textContent = vm.name;
+  meta.className = 'meta' + (vm.state === 'running' ? ' on' : '');
+  meta.textContent = `${STATE[vm.state]} · ${OS[vm.os]} · RAM ${vm.ram} MB · ${vm.cpus} คอร์`;
+  row.className = 'row';
+  if (vm.screen) {
+    const a = document.createElement('a');
+    a.className = 'btn main'; a.href = vm.screen; a.target = '_blank'; a.textContent = 'เปิดหน้าจอ';
+    row.append(a);
+  }
+  if (vm.state === 'running') row.append(button('ปิดเครื่อง', () => act(vm.name, 'shutdown')));
+  if (vm.state === 'stopped') row.append(button('เปิดเครื่อง', () => act(vm.name, 'start'), 'main'), button('ตั้งค่า', () => open(vm)),
+    button('ลบ', () => confirm(`ลบ ${vm.name} และข้อมูลในดิสก์ทั้งหมด? กู้คืนไม่ได้`) && act(vm.name, 'delete'), 'danger'));
+  else row.append(button(vm.state === 'creating' ? 'ยกเลิก' : 'ปิดทันที', () => confirm('หยุดทันที? งานที่ยังไม่บันทึกจะหาย') && act(vm.name, 'kill'), 'danger'));
+  el.append(h, meta);
+  if (vm.slow) {
+    const w = document.createElement('p');
+    w.className = 'danger'; w.textContent = 'ช้า: ไม่พบตัวเร่ง VM ของเครื่อง ดูวิธีเปิดใน README.md';
+    el.append(w);
+  }
+  el.append(row);
+  if (vm.log.trim()) {
+    const d = document.createElement('details'), s = document.createElement('summary'), p = document.createElement('pre');
+    s.textContent = 'บันทึก'; p.textContent = vm.log; d.dataset.vm = vm.name; d.append(s, p); el.append(d);
+  }
+  return el;
+}
+async function refresh() {
+  try { data = await call(''); } catch (e) { $('error').textContent = e.message.includes('fetch') ? 'ติดต่อโปรแกรมไม่ได้' : e.message; last = ''; return; }
+  const now = JSON.stringify(data);
+  if (now === last) return;  // ไม่วาดใหม่ถ้าไม่มีอะไรเปลี่ยน เพื่อไม่ให้โฟกัสหลุด
+  last = now;
+  const opened = new Set([...document.querySelectorAll('#list details[open]')].map(d => d.dataset.vm));
+  $('list').replaceChildren(...data.vms.map(card));
+  document.querySelectorAll('#list details').forEach(d => d.open = opened.has(d.dataset.vm));
+  if (!data.vms.length) $('list').textContent = 'ยังไม่มี VM กด "สร้าง VM" เพื่อเริ่ม';
+  $('images').replaceChildren(...data.images.map(n => new Option(n, n)));
+  $('dir').textContent = data.imagesDir;
+  f.os.querySelector('[value=macos]').disabled = !data.macos;
+  $('macnote').hidden = data.macos;
+}
+function adapt() {
+  const mac = f.os.value === 'macos';
+  form.querySelectorAll('[data-qemu]').forEach(e => e.hidden = mac);
+  $('isolabel').textContent = mac ? 'ไฟล์ IPSW (ว่าง = โหลดรุ่นล่าสุดจาก Apple)' : 'ไฟล์ ISO';
+  for (const o of f.boot.options) o.disabled = mac ? !['disk', 'recovery'].includes(o.value) : o.value === 'recovery';
+  if (f.boot.selectedOptions[0].disabled) f.boot.value = 'disk';
+}
+function open(vm) {
+  editing = vm; form.reset(); $('formerror').textContent = '';
+  $('title').textContent = vm ? 'ตั้งค่า ' + vm.name : 'สร้าง VM';
+  f.name.disabled = f.os.disabled = !!vm;
+  form.querySelectorAll('[data-create]').forEach(e => e.style.display = vm ? 'none' : '');
+  f.arch.value = data.arch;
+  if (vm) for (const [k, v] of Object.entries(vm)) if (f[k]) f[k].value = v;
+  adapt();
+  if (!vm) defaults();
+  $('dialog').showModal();
+}
+function defaults() { [f.ram.value, f.cpus.value, f.disk.value, f.firmware.value] = DEFAULTS[f.os.value]; }
+f.os.onchange = () => { adapt(); defaults(); };
+$('new').onclick = () => open(null);
+$('cancel').onclick = () => $('dialog').close();
+form.onsubmit = async e => {
+  e.preventDefault(); $('save').disabled = true;
+  try {
+    await call(editing ? `/${editing.name}/edit` : '', Object.fromEntries(new FormData(form)));
+    $('dialog').close();
+  } catch (err) { $('formerror').textContent = err.message; }
+  $('save').disabled = false;
+  refresh();
+};
+refresh(); setInterval(() => document.hidden || refresh(), 2000);
+</script>

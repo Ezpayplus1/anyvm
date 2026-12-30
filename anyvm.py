@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""AnyVM: สร้างและเปิด VM ทุก OS ผ่านเบราว์เซอร์ โดยใช้ QEMU (และ Tart สำหรับ macOS บน Mac ชิป M)"""
+import argparse, base64, hashlib, hmac, http.server, json, os, platform, re, secrets, shutil
+import signal, socket, struct, subprocess, sys, threading, time, urllib.parse, webbrowser
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HOME = Path(os.environ.get("ANYVM_HOME", Path.home() / ".anyvm"))
+HOST_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
+OSES = ("linux", "windows", "legacy", "macos")
+FIRMWARE = ("bios", "uefi", "secure")
+BOOT = ("disk", "cdrom", "usb", "floppy", "net", "recovery")
+FILES = ("iso", "usb", "floppy", "kernel", "initrd")
+running = {}  # name -> {"p": Popen, "kind": "run" | "create", "port", "password", "tpm"}
+lock = threading.RLock()
+
+if sys.platform == "win32":  # ตัวติดตั้ง QEMU บน Windows ไม่เพิ่ม PATH ให้
+    os.environ["PATH"] += os.pathsep + r"C:\Program Files\qemu"
+
+
+class UserError(Exception):
+    pass
+
+
+def need(program, hint):
+    path = shutil.which(program)
+    if not path:
+        raise UserError(f"ไม่พบ {program} ในเครื่อง: {hint}")
+    return path
+
+
+QEMU_HINT = "ติดตั้ง QEMU ก่อน (ดูวิธีใน README.md)"
+
+
+def validate(raw):
+    """ตรวจค่าจากฟอร์ม แล้วคืนเฉพาะช่องที่รู้จัก"""
+    vm = {k: str(raw.get(k) or "").strip() for k in ("name", "os", "arch", "firmware", "boot", "source", "netboot", "append", *FILES)}
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", vm["name"]):
+        raise UserError("ชื่อใช้ได้เฉพาะ a-z 0-9 และ - ยาวไม่เกิน 31 ตัว")
+    for key, allowed in (("os", OSES), ("arch", ("x86_64", "aarch64")), ("firmware", FIRMWARE), ("boot", BOOT)):
+        if vm[key] not in allowed:
+            raise UserError(f"ค่า {key} ไม่ถูกต้อง")
+    for key, low, high in (("cpus", 1, 256), ("ram", 16, 1 << 20), ("disk", 1, 1 << 16)):
+        try:
+            vm[key] = int(raw.get(key))
+        except (TypeError, ValueError):
+            raise UserError(f"ค่า {key} ต้องเป็นตัวเลข")
+        if not low <= vm[key] <= high:
+            raise UserError(f"ค่า {key} ต้องอยู่ระหว่าง {low} ถึง {high}")
+    for key in ("source", *FILES):
+        if vm[key]:
+            path = Path(vm[key]).expanduser()
+            if not path.is_absolute():
+                path = HOME / "images" / path
+            if not path.exists():
+                raise UserError(f"ไม่พบไฟล์ {path}")
+            vm[key] = str(path)
+    if vm["netboot"] and not vm["netboot"].startswith(("http://", "https://")):
+        path = Path(vm["netboot"]).expanduser()
+        path = path if path.is_absolute() else HOME / "images" / path
+        if not path.is_file():
+            raise UserError(f"ไม่พบไฟล์ {path}")
+        vm["netboot"] = str(path)
+
+    if vm["os"] == "macos":
+        if sys.platform != "darwin" or HOST_ARCH != "aarch64":
+            raise UserError("VM macOS สร้างได้เฉพาะบน Mac ชิป Apple (M1 ขึ้นไป) เพราะ Apple อนุญาตให้รัน macOS บนเครื่อง Apple เท่านั้น")
+        if vm["boot"] not in ("disk", "recovery"):
+            raise UserError("VM macOS บูตได้จากดิสก์หรือโหมด Recovery")
+        if vm["source"]:
+            raise UserError("VM macOS ติดตั้งจาก IPSW จึงนำเข้าดิสก์อิมเมจไม่ได้")
+        return vm
+    if vm["boot"] == "recovery":
+        raise UserError("โหมด Recovery มีเฉพาะ macOS")
+    if vm["arch"] == "aarch64" and (vm["firmware"] != "uefi" or vm["os"] == "legacy"):
+        raise UserError("ARM64 รองรับเฉพาะ UEFI และใช้กับ OS รุ่นเก่าไม่ได้")
+    if vm["os"] == "legacy" and vm["firmware"] == "secure":
+        raise UserError("OS รุ่นเก่าใช้ Secure Boot ไม่ได้")
+    if vm["firmware"] != "bios" and vm["netboot"].startswith("http"):
+        raise UserError("PXE แบบ URL ใช้ได้กับ BIOS เท่านั้น สำหรับ UEFI ให้ใส่ไฟล์ .efi ในเครื่อง")
+    if vm["floppy"] and vm["os"] != "legacy":
+        raise UserError("แผ่นดิสก์เก็ตใช้ได้กับโปรไฟล์ OS รุ่นเก่าเท่านั้น")
+    for boot, key in (("cdrom", "iso"), ("usb", "usb"), ("floppy", "floppy")):
+        if vm["boot"] == boot and not vm[key]:
+            raise UserError(f"เลือกบูตจาก {boot} แต่ยังไม่ได้ใส่ไฟล์")
+    return vm
+
+
+def load(name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", name) or not (HOME / name / "vm.json").is_file():
+        raise UserError("ไม่พบ VM นี้")
+    return json.loads((HOME / name / "vm.json").read_text("utf-8"))
+
+
+def save(vm):
+    path = HOME / vm["name"] / "vm.json"
+    path.with_suffix(".tmp").write_text(json.dumps(vm, ensure_ascii=False, indent=1), "utf-8")
+    path.with_suffix(".tmp").replace(path)
+
+
+def find_firmware(vm, share):
+    """หาไฟล์ UEFI (code, vars) จากตำแหน่งที่แต่ละระบบติดตั้งไว้"""
+    ovmf, fedora, arch = Path("/usr/share/OVMF"), Path("/usr/share/edk2/ovmf"), Path("/usr/share/edk2/x64")
+    if vm["arch"] == "aarch64":
+        pairs = [(Path("/usr/share/AAVMF/AAVMF_CODE.fd"), Path("/usr/share/AAVMF/AAVMF_VARS.fd")),
+                 (share / "edk2-aarch64-code.fd", share / "edk2-arm-vars.fd"),
+                 (share / "edk2-aarch64-code.fd", share / "edk2-aarch64-vars.fd")]
+    elif vm["firmware"] == "secure":  # ต้องเป็น vars ที่ลงกุญแจ Microsoft ไว้แล้ว ไม่งั้น Secure Boot ไม่ทำงานจริง
+        pairs = [(ovmf / "OVMF_CODE_4M.ms.fd", ovmf / "OVMF_VARS_4M.ms.fd"),
+                 (fedora / "OVMF_CODE.secboot.fd", fedora / "OVMF_VARS.secboot.fd")]
+    else:
+        pairs = [(ovmf / "OVMF_CODE_4M.fd", ovmf / "OVMF_VARS_4M.fd"),
+                 (fedora / "OVMF_CODE.fd", fedora / "OVMF_VARS.fd"),
+                 (arch / "OVMF_CODE.4m.fd", arch / "OVMF_VARS.4m.fd"),
+                 (share / "edk2-x86_64-code.fd", share / "edk2-i386-vars.fd")]
+    for code, blank_vars in pairs:
+        if code.is_file() and blank_vars.is_file():
+            return code, blank_vars
+    raise UserError("ไม่พบเฟิร์มแวร์ UEFI" + (" แบบ Secure Boot (มีบน Linux ที่ติดตั้งแพ็กเกจ ovmf)" if vm["firmware"] == "secure" else ""))
+
+
+def qemu_args(vm, port, tpm=False):
+    d, x86, os_ = HOME / vm["name"], vm["arch"] == "x86_64", vm["os"]
+    exe = need("qemu-system-" + vm["arch"], QEMU_HINT)
+    q = lambda path: str(path).replace(",", ",,")  # QEMU ใช้ , คั่นตัวเลือก
+    kvm = sys.platform == "linux" and HOST_ARCH == vm["arch"] and os.access("/dev/kvm", os.R_OK | os.W_OK)
+
+    machine = ("pc" if os_ == "legacy" else "q35") if x86 else "virt"
+    cpu = "max"
+    if vm["firmware"] == "secure":
+        machine += ",smm=on"
+    accel = []
+    if HOST_ARCH == vm["arch"]:
+        if sys.platform == "linux":
+            accel = ["-accel", "kvm"]
+        elif sys.platform == "darwin":
+            accel = ["-accel", "hvf"]
+        elif sys.platform == "win32":
+            accel = ["-accel", "whpx"]
+    if kvm and os_ == "windows" and x86:  # ลด CPU ตอน Windows อยู่เฉย
+        cpu += ",hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-time,hv-vpindex,hv-synic,hv-stimer"
+    args = [exe, "-name", vm["name"], "-nodefaults", "-no-user-config", "-machine", machine, *accel, "-accel", "tcg",
+            "-cpu", cpu, "-smp", f"cores={vm['cpus']}", "-m", str(vm["ram"]), "-monitor", "stdio",
+            "-object", f"secret,id=vnc,file={q(d / 'vnc.txt')}",
+            "-vnc", f"127.0.0.1:{port - 5900},password-secret=vnc"]
+    if os_ != "linux":
+        args += ["-rtc", "base=localtime"]
+
+    if vm["firmware"] != "bios":
+        code, blank_vars = find_firmware(vm, Path(exe).resolve().parent.parent / "share/qemu" if sys.platform != "win32" else Path(exe).parent / "share")
+        nvram = d / f"vars-{vm['firmware']}.fd"
+        if not nvram.exists():
+            shutil.copyfile(blank_vars, nvram)
+        args += ["-drive", f"if=pflash,format=raw,readonly=on,file={q(code)}", "-drive", f"if=pflash,format=raw,file={q(nvram)}"]
+        if vm["firmware"] == "secure":
+            args += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
+    if tpm:
+        args += ["-chardev", f"socket,id=tpm,path={q(d / 'tpm.sock')}", "-tpmdev", "emulator,id=tpm0,chardev=tpm",
+                 "-device", "tpm-crb,tpmdev=tpm0" if x86 else "tpm-tis-device,tpmdev=tpm0"]
+
+    # USB, จอ, เมาส์
+    args += ["-device", "piix3-usb-uhci" if os_ == "legacy" else "qemu-xhci", "-device", "usb-tablet"]
+    if not x86:
+        args += ["-device", "usb-kbd"]
+    vga = "VGA" if x86 and os_ != "linux" else "virtio-vga" if x86 else "ramfb" if os_ == "windows" else "virtio-gpu-pci"
+    args += ["-device", vga]
+    if os_ == "linux":
+        args += ["-device", "virtio-rng-pci"]
+        if sys.platform != "win32":  # คืน RAM ที่ guest ไม่ใช้ให้เครื่องจริง (QEMU บน Windows ทำไม่ได้และจะเขียน error ไม่หยุด)
+            args += ["-device", "virtio-balloon-pci,free-page-reporting=on"]
+
+    order = ["disk", "cdrom", "usb", "floppy", "net"]
+    order.remove(vm["boot"])
+    index = {b: i for i, b in enumerate([vm["boot"], *order], 1)}  # 0 สงวนไว้ให้ -kernel
+
+    disk = "virtio-blk-pci" if os_ == "linux" else "ide-hd,bus=ide.0" if x86 else "nvme,serial=anyvm"
+    args += ["-drive", f"if=none,id=disk,format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(d / 'disk.qcow2')}",
+             "-device", f"{disk},drive=disk,bootindex={index['disk']}"]
+    if vm["iso"]:
+        args += ["-drive", f"if=none,id=cd,media=cdrom,readonly=on,format=raw,file={q(vm['iso'])}",
+                 "-device", f"{'ide-cd,bus=ide.1' if x86 else 'usb-storage'},drive=cd,bootindex={index['cdrom']}"]
+    if vm["usb"]:  # snapshot=on: ไม่เขียนทับแฟลชไดรฟ์หรืออิมเมจต้นฉบับ
+        args += ["-drive", f"if=none,id=usb,format=raw,snapshot=on,file={q(vm['usb'])}",
+                 "-device", f"usb-storage,drive=usb,removable=on,bootindex={index['usb']}"]
+    if vm["floppy"]:
+        args += ["-drive", f"if=none,id=fd,format=raw,snapshot=on,file={q(vm['floppy'])}",
+                 "-device", "floppy,drive=fd", "-global", f"isa-fdc.bootindexA={index['floppy']}"]
+
+    net = "user,id=net"
+    if vm["netboot"].startswith("http"):
+        net += f",bootfile={q(vm['netboot'])}"
+    elif vm["netboot"]:
+        net += f",tftp={q(Path(vm['netboot']).parent)},bootfile={q(Path(vm['netboot']).name)}"
+    nic = "rtl8139" if os_ == "legacy" else "e1000e" if os_ == "windows" and x86 else "virtio-net-pci"
+    args += ["-netdev", net, "-device", f"{nic},netdev=net,bootindex={index['net']}"]
+
+    if vm["kernel"]:
+        args += ["-kernel", vm["kernel"]]
+        args += ["-initrd", vm["initrd"]] if vm["initrd"] else []
+        args += ["-append", vm["append"]] if vm["append"] else []
+    return args
+
+
+def spawn(argv, log, mode="w"):
+    # แยกจากหน้าต่างโปรแกรม เพื่อไม่ให้ Ctrl+C หรือการปิดหน้าต่างฆ่า VM ทันที
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {"start_new_session": True}
+    with open(log, mode, encoding="utf-8") as out:
+        return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, **group)
+
+
+def alive(name):
+    entry = running.get(name)
+    return entry if entry and entry["p"].poll() is None else None
+
+
+def create(raw):
+    vm = validate(raw)
+    d = HOME / vm["name"]
+    if vm["name"] == "images" or d.exists():
+        raise UserError("มีชื่อนี้อยู่แล้ว")
+    if vm["os"] == "macos":
+        argv = [need("tart", "ติดตั้งด้วย brew install openai/tools/tart"), "create", "anyvm-" + vm["name"],
+                "--from-ipsw", vm["iso"] or "latest", "--disk-size", str(vm["disk"])]
+    else:
+        img, tmp = need("qemu-img", QEMU_HINT), str(d / "disk.tmp")
+        argv = [img, "convert", "-O", "qcow2", vm["source"], tmp] if vm["source"] else [img, "create", "-f", "qcow2", tmp, f"{vm['disk']}G"]
+    d.mkdir(parents=True)
+    save(vm)
+    p = spawn(argv, d / "log.txt")
+    running[vm["name"]] = {"p": p, "kind": "create"}
+
+    def finish():  # ดิสก์ที่แปลงไม่เสร็จจะไม่ถูกนำไปใช้
+        if p.wait() == 0 and (d / "disk.tmp").exists():
+            (d / "disk.tmp").replace(d / "disk.qcow2")
+    threading.Thread(target=finish, daemon=True).start()
+
+
+def edit(name, raw):
+    old = load(name)
+    if alive(name):
+        raise UserError("ปิด VM ก่อนแก้ไข")
+    vm = validate({**raw, **{k: old[k] for k in ("name", "os", "arch", "disk")}, "source": ""})
+    save(vm)
+
+
+def free_port():
+    taken = {e.get("port") for e in running.values()}  # QEMU ที่เพิ่งเปิดอาจยังไม่ทันจับพอร์ต
+    for port in range(5900, 6900):
+        if port in taken:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
+    raise UserError("ไม่มีพอร์ตว่างสำหรับหน้าจอ")
+
+
+def start(name):
+    vm, d = load(name), HOME / name
+    if alive(name):
+        raise UserError("VM นี้กำลังทำงานอยู่")
+    if vm["os"] == "macos":
+        tart, target = need("tart", "ติดตั้งด้วย brew install openai/tools/tart"), "anyvm-" + name
+        done = subprocess.run([tart, "set", target, "--cpu", str(vm["cpus"]), "--memory", str(vm["ram"])], capture_output=True, text=True)
+        if done.returncode:
+            raise UserError(done.stderr.strip() or "ตั้งค่า VM macOS ไม่สำเร็จ")
+        argv = [tart, "run", target, "--no-graphics", "--vnc-experimental"] + (["--recovery"] if vm["boot"] == "recovery" else [])
+        running[name] = {"p": spawn(argv, d / "log.txt"), "kind": "run"}
+        return
+    if not (d / "disk.qcow2").exists():
+        raise UserError("ดิสก์ยังสร้างไม่เสร็จหรือสร้างไม่สำเร็จ ดูบันทึกของ VM")
+    port, password = free_port(), secrets.token_hex(4)
+    swtpm = shutil.which("swtpm") if vm["os"] == "windows" and vm["firmware"] != "bios" else None
+    argv = qemu_args(vm, port, bool(swtpm))
+    (d / "vnc.txt").write_text(password)
+    if swtpm:  # Windows 11 ต้องการ TPM 2.0
+        (d / "tpm").mkdir(exist_ok=True)
+        (d / "tpm.sock").unlink(missing_ok=True)
+        tpm = spawn([swtpm, "socket", "--tpm2", "--tpmstate", f"dir={d / 'tpm'}", "--ctrl", f"type=unixio,path={d / 'tpm.sock'}", "--terminate"], d / "tpm.log")
+        for _ in range(50):
+            if (d / "tpm.sock").exists() or tpm.poll() is not None:
+                break
+            time.sleep(0.1)
+    p = spawn(argv, d / "log.txt")
+    running[name] = {"p": p, "kind": "run", "port": port, "password": password}
+
+
+def stop(name, force):
+    entry = alive(name)
+    if not entry:
+        return
+    if entry["kind"] == "create":
+        if not force:
+            raise UserError("กำลังสร้างอยู่")
+        entry["p"].terminate()
+    elif load(name)["os"] == "macos":  # tart: SIGUSR2 = ขอให้ guest ปิดตัว, SIGINT = ปิดทันที
+        entry["p"].send_signal(signal.SIGINT if force else signal.SIGUSR2)
+    else:
+        try:
+            entry["p"].stdin.write(b"quit\n" if force else b"system_powerdown\n")
+            entry["p"].stdin.flush()
+        except OSError:
+            pass  # QEMU ปิดไปก่อนแล้ว
+
+
+def delete(name):
+    vm = load(name)
+    if alive(name):
+        raise UserError("ปิด VM ก่อนลบ")
+    if vm["os"] == "macos":
+        done = subprocess.run([need("tart", "ต้องใช้ tart เพื่อลบ"), "delete", "anyvm-" + name], capture_output=True, text=True)
+        if done.returncode and "does not exist" not in done.stderr:
+            raise UserError(done.stderr.strip())
+    shutil.rmtree(HOME / name)
+    running.pop(name, None)
+
+
+def screen(name):
+    """(พอร์ต, รหัส) ของหน้าจอ หรือ None ถ้ายังไม่พร้อม"""
+    entry = alive(name)
+    if not entry or entry["kind"] != "run":
+        return None
+    if "port" not in entry:  # tart เลือกพอร์ตเองแล้วพิมพ์ออกมา
+        found = re.search(r"vnc://:([^@\s]+)@127\.0\.0\.1:(\d+)", (HOME / name / "log.txt").read_text("utf-8", "replace"))
+        if not found:
+            return None
+        entry["password"], entry["port"] = found[1], int(found[2])
+    return entry["port"], entry["password"]
+
+
+def listing():
+    vms = []
+    for path in sorted(HOME.glob("*/vm.json")):
+        vm, entry = json.loads(path.read_text("utf-8")), alive(path.parent.name)
+        log = path.parent / "log.txt"
+        vm["state"] = {"create": "creating", "run": "running"}[entry["kind"]] if entry else "stopped"
+        vm["log"] = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log.read_text("utf-8", "replace")[-1500:]) if log.exists() else ""
+        vm["slow"] = vm["state"] == "running" and "failed to initialize" in vm["log"]  # QEMU หาตัวเร่งไม่เจอ
+        view = screen(vm["name"])
+        if view:
+            vm["log"] = vm["log"].replace(view[1], "***")
+            vm["screen"] = "novnc/vnc.html?" + urllib.parse.urlencode({"path": "../vnc/" + vm["name"], "autoconnect": 1, "resize": "scale"}) + "#password=" + view[1]
+        vms.append(vm)
+    images = HOME / "images"
+    return {"vms": vms, "images": sorted(p.name for p in images.iterdir() if p.is_file()), "imagesDir": str(images),
+            "arch": HOST_ARCH, "macos": sys.platform == "darwin" and HOST_ARCH == "aarch64"}
+
+
+def frame(data):
+    n = len(data)
+    head = bytes([0x82, n]) if n < 126 else struct.pack("!BBH", 0x82, 126, n) if n < 65536 else struct.pack("!BBQ", 0x82, 127, n)
+    return head + data
+
+
+def read_frame(f):
+    """อ่านเฟรม WebSocket จากเบราว์เซอร์ คืน (opcode, data)"""
+    head = f.read(2)
+    if len(head) < 2:
+        return 8, b""
+    n = head[1] & 127
+    if n > 125:
+        n = int.from_bytes(f.read(2 if n == 126 else 8), "big")
+    if not head[1] & 128 or n > 1 << 24:
+        return 8, b""
+    mask, data = f.read(4), f.read(n)
+    if len(mask) < 4 or len(data) < n:
+        return 8, b""
+    key = (mask * (n // 4 + 1))[:n]
+    return head[0] & 15, (int.from_bytes(data, "big") ^ int.from_bytes(key, "big")).to_bytes(n, "big")
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, ".js": "text/javascript"}
+    token = ""
+
+    def __init__(self, *args):
+        super().__init__(*args, directory=str(HERE / "web"))
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body, kind="application/json", **headers):
+        data = body.encode() if isinstance(body, str) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        for key, value in {"Content-Type": kind + "; charset=utf-8", "Content-Length": str(len(data)), **headers}.items():
+            self.send_header(key.replace("_", "-"), value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def authorized(self):
+        cookie = re.search(r"(?:^|;\s*)anyvm=([\w-]+)", self.headers.get("Cookie", ""))
+        if cookie and hmac.compare_digest(cookie[1], self.token):
+            return True
+        self.reply(401, "<!doctype html><meta name=viewport content='width=device-width'><p>เปิดด้วยลิงก์ที่มีรหัส ซึ่งแสดงในหน้าต่างโปรแกรม AnyVM", "text/html")
+        return False
+
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        given = urllib.parse.parse_qs(url.query).get("token", [""])[0]
+        if url.path == "/" and given and hmac.compare_digest(given.encode(), self.token.encode()):
+            return self.reply(303, "", Location="/", Set_Cookie=f"anyvm={self.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000")
+        if not self.authorized():
+            return
+        if url.path == "/api/vms":
+            with lock:
+                data = listing()
+            return self.reply(200, data)
+        if url.path.startswith("/vnc/"):
+            return self.tunnel(url.path[5:])
+        super().do_GET()
+
+    def do_HEAD(self):
+        if self.authorized():
+            super().do_HEAD()
+
+    def do_POST(self):
+        if not self.authorized():
+            return
+        # บังคับ JSON เพื่อให้เว็บอื่นส่งคำสั่งข้ามมาไม่ได้
+        if self.headers.get("Content-Type") != "application/json":
+            return self.reply(415, {"error": "ต้องเป็น JSON"})
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= size <= 1 << 16:
+                raise UserError("ข้อมูลใหญ่เกินไป")
+            body = json.loads(self.rfile.read(size) or b"{}")
+            if not isinstance(body, dict):
+                raise UserError("ข้อมูลไม่ถูกต้อง")
+            parts = urllib.parse.urlsplit(self.path).path.split("/")[1:]
+            actions = {"start": start, "shutdown": lambda n: stop(n, False), "kill": lambda n: stop(n, True),
+                       "delete": delete, "edit": lambda n: edit(n, body)}
+            with lock:
+                if parts == ["api", "vms"]:
+                    create(body)
+                elif len(parts) == 4 and parts[:2] == ["api", "vms"] and parts[3] in actions:
+                    load(parts[2])
+                    actions[parts[3]](parts[2])
+                else:
+                    return self.reply(404, {"error": "ไม่พบคำสั่ง"})
+            self.reply(200, {})
+        except UserError as e:
+            self.reply(400, {"error": str(e)})
+        except (OSError, ValueError) as e:
+            self.reply(500, {"error": f"ผิดพลาด: {e}"})
+
+    def tunnel(self, name):
+        """ส่งต่อ WebSocket ของ noVNC ไปยังพอร์ต VNC ในเครื่อง"""
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key or urllib.parse.urlsplit(self.headers.get("Origin", "")).netloc != self.headers.get("Host"):
+            return self.reply(403, {"error": "ปฏิเสธการเชื่อมต่อ"})
+        vnc = None
+        for _ in range(50):  # VM ที่เพิ่งเปิดอาจยังไม่พร้อมรับการเชื่อมต่อ
+            with lock:
+                view = screen(name)
+            try:
+                vnc = socket.create_connection(("127.0.0.1", view[0]), 5) if view else None
+            except OSError:
+                pass
+            if vnc or not alive(name):
+                break
+            time.sleep(0.2)
+        if not vnc:
+            return self.reply(404, {"error": "หน้าจอยังไม่พร้อม"})
+        vnc.settimeout(None)
+        self.protocol_version = "HTTP/1.1"
+        self.close_connection = True
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode())
+        self.end_headers()
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+        def to_browser():
+            try:
+                while data := vnc.recv(65536):
+                    self.connection.sendall(frame(data))
+                self.connection.sendall(b"\x88\x00")
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        threading.Thread(target=to_browser, daemon=True).start()
+        try:
+            while True:
+                opcode, data = read_frame(self.rfile)
+                if opcode == 8:
+                    break
+                if opcode in (0, 2):
+                    vnc.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                vnc.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            vnc.close()
+
+
+def say(*words):
+    try:
+        print(*words, flush=True)
+    except OSError:
+        pass  # หน้าต่างถูกปิดไปแล้ว
+
+
+def shutdown_all():
+    names = [n for n in list(running) if alive(n)]
+    if not names:
+        return
+    try:
+        for n in names:  # สั่งปิดก่อนพิมพ์ เพราะถ้าหน้าต่างถูกปิด Windows ให้เวลาแค่ไม่กี่วินาที
+            stop(n, running[n]["kind"] == "create")
+        say("กำลังปิด VM:", ", ".join(names), "(กด Ctrl+C อีกครั้งเพื่อปิดทันที)")
+        deadline = time.time() + 60
+        while time.time() < deadline and any(alive(n) for n in names):
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        pass
+    for n in names:
+        if alive(n):
+            say("ปิดทันที:", n)
+            stop(n, True)
+            try:
+                running[n]["p"].wait(10)
+            except subprocess.TimeoutExpired:
+                running[n]["p"].kill()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--port", type=int, default=8006)
+    ap.add_argument("--no-browser", action="store_true", help="ไม่ต้องเปิดเบราว์เซอร์ให้")
+    opt = ap.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    (HOME / "images").mkdir(parents=True, exist_ok=True)
+    os.chmod(HOME, 0o700)
+    token = HOME / "token"
+    if not token.exists():
+        token.touch(0o600)
+        token.write_text(secrets.token_urlsafe(24))
+    Handler.token = token.read_text().strip()
+    # เปิดเฉพาะในเครื่อง การเข้าจากข้างนอกให้ผ่าน Tailscale (ดู README.md)
+    http.server.ThreadingHTTPServer.allow_reuse_address = sys.platform != "win32"  # บน Windows จะยอมให้เปิดพอร์ตซ้ำ
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", opt.port), Handler)
+    except OSError as e:
+        sys.exit(f"เปิดพอร์ต {opt.port} ไม่ได้ ({e}) โปรแกรมอาจเปิดอยู่แล้ว หรือใช้ --port เลือกพอร์ตอื่น")
+    url = f"http://127.0.0.1:{opt.port}/?token={Handler.token}"
+    say("AnyVM พร้อมใช้งานที่", url, "\nกด Ctrl+C เพื่อปิด")
+    if not opt.no_browser:
+        webbrowser.open(url)
+
+    closing = [getattr(signal, s) for s in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, s)]  # SIGHUP/SIGBREAK = ปิดหน้าต่าง
+
+    def on_close(*_):
+        for s in closing:
+            signal.signal(s, signal.SIG_IGN)
+        raise KeyboardInterrupt
+    for s in closing:
+        signal.signal(s, on_close)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        shutdown_all()
+
+
+if __name__ == "__main__":
+    main()
