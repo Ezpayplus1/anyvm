@@ -79,7 +79,8 @@ def parse_ports(text):
         if not found:
             raise UserError("พอร์ตต้องเป็นตัวเลข เช่น 22 หรือ 8080:80")
         inside = int(found[2])
-        outside = int(found[1] or (inside if inside >= 1024 else inside + 10000))  # พอร์ตต่ำกว่า 1024 ต้องใช้สิทธิ์ผู้ดูแล
+        # พอร์ตต่ำกว่า 1024 ต้องใช้สิทธิ์ผู้ดูแล ส่วนเว็บใช้ 8080 เพราะเบราว์เซอร์บล็อกพอร์ต 10080
+        outside = int(found[1] or (inside if inside >= 1024 else 8080 if inside == 80 else inside + 10000))
         if not (1 <= inside <= 65535 and 1024 <= outside <= 65535):
             raise UserError("พอร์ตของคอมต้องอยู่ระหว่าง 1024 ถึง 65535")
         pairs.append((outside, inside))
@@ -107,9 +108,9 @@ def validate(raw):
     vm["ports"] = " ".join(f"{a}:{b}" for a, b in parse_ports(vm["ports"]))
     if vm["get"] and vm["get"] not in CATALOG:
         raise UserError("ไม่รู้จัก OS ที่ให้โหลด")
-    for key, low, high in (("cpus", 1, 256), ("ram", 16, 1 << 20), ("disk", 1, 1 << 16)):
+    for key, low, high in (("cpus", 1, 256), ("ram", 16, 1 << 20), ("disk", 1, 1 << 16), ("data", 0, 1 << 16)):
         try:
-            vm[key] = int(raw.get(key))
+            vm[key] = int(raw.get(key) or 0 if key == "data" else raw.get(key))
         except (TypeError, ValueError):
             raise UserError(f"ค่า {key} ต้องเป็นตัวเลข")
         if not low <= vm[key] <= high:
@@ -153,10 +154,16 @@ def validate(raw):
     return vm
 
 
+def read(path):
+    vm = json.loads(path.read_text("utf-8"))
+    vm["ports"] = re.sub(r"\b10080:80\b", "8080:80", vm.get("ports", ""))  # รุ่นก่อนตั้งพอร์ตที่เบราว์เซอร์บล็อกไว้
+    return vm
+
+
 def load(name):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", name) or not (HOME / name / "vm.json").is_file():
         raise UserError("ไม่พบ VM นี้")
-    return json.loads((HOME / name / "vm.json").read_text("utf-8"))
+    return read(HOME / name / "vm.json")
 
 
 def save(vm):
@@ -243,6 +250,10 @@ def qemu_args(vm, port, tpm=False):
     disk = "virtio-blk-pci" if os_ == "linux" else "ide-hd,bus=ide.0" if x86 else "nvme,serial=anyvm"
     args += ["-drive", f"if=none,id=disk,format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(d / 'disk.qcow2')}",
              "-device", f"{disk},drive=disk,bootindex={index['disk']}"]
+    if vm.get("data"):
+        extra = "virtio-blk-pci" if os_ == "linux" else ("ide-hd,bus=ide.0,unit=1" if os_ == "legacy" else "ide-hd,bus=ide.2") if x86 else "nvme"
+        args += ["-drive", f"if=none,id=data,format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(d / 'data.qcow2')}",
+                 "-device", f"{extra},drive=data,serial=data"]
     if vm["iso"]:
         args += ["-drive", f"if=none,id=cd,media=cdrom,readonly=on,format=raw,file={q(vm['iso'])}",
                  "-device", f"{'ide-cd,bus=ide.1' if x86 else 'usb-storage'},drive=cd,bootindex={index['cdrom']}"]
@@ -380,6 +391,7 @@ def edit(name, raw):
         raise UserError("ปิด VM ก่อนแก้ไข")
     vm = validate({**raw, **{k: old[k] for k in ("name", "os", "arch", "disk")}, "source": "", "get": "" if raw.get("iso") else old.get("get", "")})
     vm["mac"] = old.get("mac") or new_mac()
+    vm["data"] = old.get("data") or vm["data"]  # มีดิสก์ข้อมูลแล้วไม่เปลี่ยนขนาดและไม่ถอด
     save(vm)
 
 
@@ -423,8 +435,15 @@ def start(name):
         return
     if not (d / "disk.qcow2").exists():
         raise UserError("ดิสก์ยังสร้างไม่เสร็จหรือสร้างไม่สำเร็จ ดูบันทึกของ VM")
+    if vm.get("data") and not (d / "data.qcow2").exists():
+        made = subprocess.run([need("qemu-img", QEMU_HINT), "create", "-f", "qcow2", str(d / "data.tmp"), f"{vm['data']}G"], capture_output=True, text=True)
+        if made.returncode:
+            raise UserError(made.stderr.strip() or "สร้างดิสก์ข้อมูลไม่สำเร็จ")
+        (d / "data.tmp").replace(d / "data.qcow2")
     for outside, _ in [] if vm.get("net") else parse_ports(vm.get("ports", "")):
         with socket.socket() as s:
+            if sys.platform != "win32":  # ไม่นับการเชื่อมต่อเก่าที่เพิ่งปิด ไม่งั้นปิดแล้วเปิด VM ทันทีไม่ได้ (บน Windows ตัวเลือกนี้มีความหมายอื่น)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind(("", outside))
             except OSError:
@@ -515,7 +534,7 @@ def windows11():
 def listing():
     vms = []
     for path in sorted(HOME.glob("*/vm.json")):
-        vm, entry = json.loads(path.read_text("utf-8")), alive(path.parent.name)
+        vm, entry = read(path), alive(path.parent.name)
         log = path.parent / "log.txt"
         vm["state"] = {"create": "creating", "run": "running"}[entry["kind"]] if entry else "stopped"
         vm["log"] = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log.read_text("utf-8", "replace")[-1500:]) if log.exists() else ""

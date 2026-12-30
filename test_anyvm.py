@@ -48,10 +48,23 @@ class Args(unittest.TestCase):
                     anyvm.validate({**BASE, **bad})
         self.assertIn("-netdev user,id=net", self.args())
 
+    def test_data_disk(self):
+        self.assertNotIn("data.qcow2", self.args())
+        for os_, device in (("linux", "virtio-blk-pci"), ("windows", "ide-hd,bus=ide.2"), ("legacy", "ide-hd,bus=ide.0,unit=1")):
+            self.assertIn(f"{device},drive=data", self.args(os=os_, data="8"))
+        anyvm.save(anyvm.validate({**BASE, "data": 8}))
+        self.addCleanup((anyvm.HOME / "t" / "vm.json").unlink)
+        anyvm.edit("t", {**BASE, "data": ""})
+        self.assertEqual(anyvm.load("t")["data"], 8)
+
     def test_ports(self):
         self.assertIn("user,id=net,hostfwd=tcp::10022-:22,hostfwd=tcp::8080-:80", self.args(ports="22, 8080:80"))
         with mock.patch.object(anyvm, "networks", lambda: ["br0"]):
             self.assertNotIn("hostfwd", self.args(ports="22", net="br0"))
+        self.assertIn("tcp::8080-:80", self.args(ports="80"))
+        anyvm.save({**anyvm.validate({**BASE}), "ports": "10080:80 10022:22"})  # ไฟล์จากรุ่นก่อน
+        self.addCleanup((anyvm.HOME / "t" / "vm.json").unlink)
+        self.assertEqual(anyvm.load("t")["ports"], "8080:80 10022:22")
         for bad in ("x", "80:22", "70000", "0", "22 10022:80", "22-:23,smb=/"):
             with self.assertRaises(anyvm.UserError, msg=bad):
                 self.args(ports=bad)

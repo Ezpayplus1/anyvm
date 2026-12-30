@@ -57,6 +57,7 @@
       <label>RAM (MB)<input name="ram" type="number" min="16" required></label>
       <label>CPU (คอร์)<input name="cpus" type="number" min="1" required></label>
       <label data-create>ขนาดดิสก์สูงสุด (GB)<input name="disk" type="number" min="1" required><small>ใช้พื้นที่จริงเท่าที่มีข้อมูล</small></label>
+      <label data-qemu>เพิ่มดิสก์ข้อมูล (GB)<input name="data" type="number" min="0" placeholder="ไม่มี"><small>ดิสก์เปล่าอีกลูก เช่น สำหรับ NAS เพิ่มแล้วเปลี่ยนขนาดไม่ได้</small></label>
       <label>บูตจากอะไรก่อน<select name="boot">
         <option value="disk">ดิสก์ (ถ้าว่างจะไปตัวถัดไป)</option><option value="cdrom">ISO</option><option value="usb">USB</option>
         <option value="floppy">ดิสก์เก็ต</option><option value="net">เครือข่าย (PXE)</option><option value="recovery">macOS Recovery</option></select></label>
@@ -146,7 +147,13 @@ function card(vm) {
   }
   if (vm.state === 'running' && vm.ports && !vm.net) {
     const w = document.createElement('p');
-    w.className = 'note'; w.textContent = 'เข้าจากเครื่องอื่นในบ้าน: ' + vm.ports.split(' ').map(p => { const [a, b] = p.split(':'); return `${data.ip || 'IP ของคอม'}:${a} (พอร์ต ${b} ใน VM)`; }).join(', ');
+    w.className = 'note'; w.append('เข้าจากเครื่องอื่นในบ้าน:');
+    for (const [a, b] of vm.ports.split(' ').map(p => p.split(':'))) {
+      const at = `${data.ip || 'IP ของคอม'}:${a}`, link = document.createElement('a');
+      link.textContent = 'http://' + at; link.href = link.textContent; link.target = '_blank'; link.rel = 'noopener';
+      w.append(' ', b === '80' && data.ip ? link : at, ` (พอร์ต ${b} ใน VM)`);
+    }
+    w.append(' ส่วน IP ที่ขึ้นบนจอ VM เช่น 10.0.2.15 ใช้จากข้างนอกไม่ได้');
     el.append(w);
   }
   if (vm.state === 'creating') {
@@ -218,6 +225,7 @@ function open(vm) {
   $('save').textContent = vm ? 'บันทึก' : 'สร้างและเปิดเครื่อง';
   f.name.disabled = !!vm; $('more').open = !!vm; $('choices').hidden = !!vm; $('filebox').hidden = false;
   form.querySelectorAll('[data-create]').forEach(e => e.style.display = vm ? 'none' : '');
+  f.data.readOnly = !!vm?.data;
   if (vm) {
     form.querySelector('[data-custom]').hidden = true;
     for (const [k, v] of Object.entries(vm)) if (f[k]) f[k].value = v;
