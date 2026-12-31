@@ -67,18 +67,34 @@ class Args(unittest.TestCase):
         anyvm.save({**anyvm.validate({**BASE}), "data": [8, 20]})
         for name, gb in (("disk.qcow2", 1), ("data.qcow2", 8), ("data2.qcow2", 20)):
             disk(name, gb)
-        run = lambda argv, **kw: calls.append(argv[-2:]) or mock.Mock(returncode=0)
-        with mock.patch.object(anyvm.subprocess, "run", run):
+        run = lambda argv, **kw: argv[1] == "resize" and calls.append(argv[-2:]) or mock.Mock(returncode=0, stderr=busy)
+        busy, change = "", {**BASE, "disk": 5, "data": [{"name": "data2", "size": 30}, {"name": "", "size": 7}]}
+        with mock.patch.object(anyvm.subprocess, "run", run), mock.patch.object(anyvm.shutil, "which", lambda p: p):
             anyvm.edit("t", {**BASE, "data": ""})  # หน้าเว็บรุ่นเก่าที่เปิดค้างไว้ต้องไม่ลบดิสก์
             self.assertEqual((calls, len(anyvm.load("t")["data"])), ([], 2))
             for bad in ([{"name": "data", "size": 4}], [{"name": "../x", "size": 9}], [{"name": "data", "size": "x"}], [{"name": "data", "size": 8}] * 2):
                 with self.assertRaises(anyvm.UserError):
                     anyvm.edit("t", {**BASE, "data": bad})
-            self.assertTrue((d / "data2.qcow2").exists())
-            anyvm.edit("t", {**BASE, "disk": 5, "data": [{"name": "data2", "size": 30}, {"name": "", "size": 7}]})
+            with self.assertRaises(anyvm.UserError):  # หน้าที่ค้างไว้ไม่รู้ว่ามี data จึงไม่ได้สั่งลบ
+                anyvm.edit("t", change)
+            busy = 'Failed to get "write" lock'
+            for remove in (lambda: anyvm.edit("t", {**change, "remove": ["data"]}), lambda: anyvm.delete("t")):
+                with self.assertRaises(anyvm.UserError):  # QEMU ยังใช้ไฟล์อยู่
+                    remove()
+            busy = ""
+            self.assertEqual((calls, (d / "data.qcow2").exists()), ([], True))
+            anyvm.edit("t", {**change, "remove": ["data"]})
         self.assertEqual(calls, [[str(d / "disk.qcow2"), "5G"], [str(d / "data2.qcow2"), "30G"]])
         self.assertFalse((d / "data.qcow2").exists())
         self.assertEqual(list(anyvm.load("t")["data"]), ["data2", "data3"])  # ไม่ใช้ชื่อของลูกที่เพิ่งลบ
+
+    def test_resume_after_full_disk(self):
+        vm, tart = mock.Mock(), mock.Mock()
+        with mock.patch.dict(anyvm.running, {"a": {"p": vm, "port": 5900}, "m": {"p": tart}}, clear=True):
+            for free in (9, 0, 0, 9, 9):
+                anyvm.resume_after_full(free)
+        vm.stdin.write.assert_called_once_with(b"cont\n")
+        tart.stdin.write.assert_not_called()
 
     def test_ports(self):
         self.assertIn("user,id=net,hostfwd=tcp::10022-:22,hostfwd=tcp::8080-:80", self.args(ports="22, 8080:80"))

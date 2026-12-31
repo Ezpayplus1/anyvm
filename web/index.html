@@ -60,7 +60,7 @@
       <div class="wide" data-qemu>
        <div class="grid" id="disks"></div>
        <button type="button" id="adddisk">เพิ่มดิสก์ข้อมูล</button>
-       <small>ดิสก์เปล่าอีกลูก เช่น สำหรับ NAS ขยายได้แต่ลดขนาดไม่ได้</small>
+       <small>ดิสก์เปล่าอีกลูก เช่น สำหรับ NAS ขยายได้แต่ลดขนาดไม่ได้ <span id="free"></span></small>
       </div>
       <label>บูตจากอะไรก่อน<select name="boot">
         <option value="disk">ดิสก์ (ถ้าว่างจะไปตัวถัดไป)</option><option value="cdrom">ISO</option><option value="usb">USB</option>
@@ -147,6 +147,11 @@ function card(vm) {
   if (vm.slow) {
     const w = document.createElement('p');
     w.className = 'danger'; w.textContent = 'ช้า: ตัวเร่ง VM ยังไม่เปิด ปิดโปรแกรมแล้วเปิดด้วย AnyVM.bat หรือ anyvm.sh อีกครั้ง ถ้ายังช้าให้ดู README';
+    el.append(w);
+  }
+  if (vm.state === 'running' && data.low) {
+    const w = document.createElement('p');
+    w.className = 'danger'; w.textContent = `พื้นที่ในคอมเหลือไม่ถึง ${data.free + 1} GB ถ้าเต็ม VM จะหยุดค้าง ให้ลบไฟล์ในคอมให้มีที่ว่าง แล้ว VM จะทำงานต่อเอง อย่ากดปิดทันที`;
     el.append(w);
   }
   if (vm.state === 'running' && vm.ports && !vm.net) {
@@ -239,6 +244,7 @@ function open(vm) {
   $('save').textContent = vm ? 'บันทึก' : 'สร้างและเปิดเครื่อง';
   f.name.disabled = !!vm; $('more').open = !!vm; $('choices').hidden = !!vm; $('filebox').hidden = false;
   form.querySelectorAll('[data-create]').forEach(e => e.style.display = vm ? 'none' : '');
+  $('free').textContent = `คอมนี้เหลือที่ว่าง ${data.free} GB`;
   $('disks').replaceChildren(); $('diskbox').hidden = vm?.os === 'macos';
   for (const [name, size] of Object.entries(vm?.data || {})) diskRow(name, size);
   if (vm) {
@@ -297,7 +303,7 @@ form.onsubmit = async e => {
   const gone = Object.keys(editing?.data || {}).filter(k => !rows.some(r => r.name === k));
   if (gone.length && !confirm(`ลบดิสก์ ${gone.join(', ')} และข้อมูลในนั้นถาวร? กู้คืนไม่ได้ ถ้า NAS ใช้ดิสก์นี้รวมกับลูกอื่นอยู่ ไฟล์ในลูกอื่นอาจเสียด้วย ต้องเอาออกจาก NAS ก่อน`)) return;
   $('save').disabled = true;
-  const body = { ...Object.fromEntries(new FormData(form)), data: rows, name: f.name.value, ...(choice && { start: true, get: choice.get || '' }) };
+  const body = { ...Object.fromEntries(new FormData(form)), data: rows, remove: gone, name: f.name.value, ...(choice && { start: true, get: choice.get || '' }) };
   if (choice?.get) body.iso = '';
   try {
     await call(editing ? `/${editing.name}/edit` : '', body);

@@ -36,6 +36,7 @@ def need(program, hint):
 
 
 QEMU_HINT = "ติดตั้ง QEMU ก่อน (ดูวิธีใน README.md)"
+LOW_SPACE = 2  # GB ที่ว่างในคอม ถ้าน้อยกว่านี้จะเตือน
 
 
 def networks():
@@ -420,6 +421,21 @@ def fetch(key, dest):
     part.replace(dest)
 
 
+def check_unused(paths):
+    """ถ้า AnyVM รอบก่อนถูกบังคับปิด QEMU อาจยังรันอยู่โดยที่ running ไม่รู้ ห้ามลบ ขยาย หรือเปิดไฟล์ที่มันใช้ซ้ำ"""
+    img = shutil.which("qemu-img")
+    for path in paths:
+        try:
+            os.replace(path, path)  # Windows ไม่ยอมให้เปลี่ยนชื่อไฟล์ที่ QEMU ใช้อยู่ (แต่ยอมให้เปิดเขียน)
+            busy = img and "Failed to get" in subprocess.run([img, "info", str(path)], capture_output=True, text=True).stderr  # Linux: QEMU ล็อกไฟล์ไว้
+        except FileNotFoundError:
+            continue
+        except OSError:
+            busy = True
+        if busy:
+            raise UserError("VM นี้ยังทำงานอยู่จากรอบก่อนที่โปรแกรมถูกปิดไป ให้ปิดระบบใน VM หรือรีสตาร์ทคอมก่อน แล้วลองใหม่")
+
+
 def edit(name, raw):
     old = load(name)
     if alive(name):
@@ -427,17 +443,21 @@ def edit(name, raw):
     vm = validate({**raw, **{k: old[k] for k in ("name", "os", "arch")}, "disk": old["disk"] if old["os"] == "macos" else raw.get("disk") or old["disk"],
                    "source": "", "get": "" if raw.get("iso") else old.get("get", "")}, old["data"])
     vm["mac"] = old.get("mac") or new_mac()
+    gone, asked = old["data"].keys() - vm["data"].keys(), raw.get("remove")
+    if gone != set(asked if isinstance(asked, list) else []):  # หน้าที่เปิดค้างไว้ไม่รู้จักดิสก์ที่เพิ่มทีหลัง
+        raise UserError("ดิสก์ของ VM นี้เปลี่ยนไปแล้วจากหน้าต่างอื่น ปิดหน้าต่างนี้แล้วเปิดตั้งค่าใหม่")
     now, want = {"disk": old["disk"], **old["data"]}, {"disk": vm["disk"], **vm["data"]}
     resized = [(HOME / name / f"{k}.qcow2", want[k], now[k]) for k in now if k in want and want[k] != now[k]]
     if any(size < before for _, size, before in resized):
         raise UserError("ลดขนาดดิสก์ไม่ได้ เพราะไฟล์ข้างในจะเสีย ให้เพิ่มดิสก์ใหม่ที่เล็กกว่า ย้ายไฟล์ แล้วค่อยลบลูกเดิม")
+    check_unused([HOME / name / f"{k}.qcow2" for k in gone] + [path for path, _, _ in resized])
     for path, size, _ in resized:
         if path.exists():
             done = subprocess.run([need("qemu-img", QEMU_HINT), "resize", "-f", "qcow2", str(path), f"{size}G"], capture_output=True, text=True)
             if done.returncode:
                 raise UserError(done.stderr.strip() or "ขยายดิสก์ไม่สำเร็จ")
     save(vm)
-    for k in old["data"].keys() - vm["data"].keys():
+    for k in gone:
         (HOME / name / f"{k}.qcow2").unlink(missing_ok=True)
 
 
@@ -481,6 +501,7 @@ def start(name):
         return
     if not (d / "disk.qcow2").exists():
         raise UserError("ดิสก์ยังสร้างไม่เสร็จหรือสร้างไม่สำเร็จ ดูบันทึกของ VM")
+    check_unused(d.glob("*.qcow2"))
     for disk, size in vm["data"].items():
         path = d / f"{disk}.qcow2"
         if path.exists():
@@ -549,6 +570,7 @@ def delete(name):
     vm = load(name)
     if alive(name):
         raise UserError("ปิด VM ก่อนลบ")
+    check_unused((HOME / name).glob("*.qcow2"))
     if vm["os"] == "macos":
         done = subprocess.run([need("tart", "ต้องใช้ tart เพื่อลบ"), "delete", "anyvm-" + name], capture_output=True, text=True)
         if done.returncode and "does not exist" not in done.stderr:
@@ -599,7 +621,7 @@ def listing():
         vms.append(vm)
     images = HOME / "images"
     return {"vms": vms, "images": sorted(p.name for p in images.iterdir() if p.is_file() and p.suffix != ".part"), "imagesDir": str(images),
-            "arch": HOST_ARCH, "windows11": windows11(), "networks": networks(), "ip": lan_ip(), "macos": sys.platform == "darwin" and HOST_ARCH == "aarch64"}
+            "arch": HOST_ARCH, "windows11": windows11(), "networks": networks(), "ip": lan_ip(), "free": free_gb(), "low": free_gb() < LOW_SPACE, "macos": sys.platform == "darwin" and HOST_ARCH == "aarch64"}
 
 
 def frame(data):
@@ -790,6 +812,32 @@ def say(*words):
         pass  # หน้าต่างถูกปิดไปแล้ว
 
 
+def free_gb():
+    return shutil.disk_usage(HOME).free >> 30
+
+
+def resume_after_full(free):
+    """QEMU หยุด VM ไว้เมื่อพื้นที่คอมเต็ม พอมีที่ว่างแล้วให้ทำงานต่อ (คำสั่ง cont ไม่มีผลกับ VM ที่ไม่ได้หยุด)"""
+    for entry in running.values():
+        if "port" not in entry:  # macOS และงานสร้าง VM ไม่ใช่ QEMU
+            continue
+        if free < LOW_SPACE:
+            entry["low"] = True
+        elif entry.pop("low", None):
+            try:
+                entry["p"].stdin.write(b"cont\n")
+                entry["p"].stdin.flush()
+            except (OSError, ValueError):
+                pass  # QEMU ปิดไปแล้ว
+
+
+def watch_space():
+    while True:
+        time.sleep(5)
+        with lock:
+            resume_after_full(free_gb())
+
+
 def shutdown_all():
     names = [n for n in list(running) if alive(n)]
     if not names:
@@ -840,6 +888,7 @@ def main():
     say("AnyVM พร้อมใช้งานที่", url, "\nกด Ctrl+C เพื่อปิด")
     if not opt.no_browser:
         webbrowser.open(url)
+    threading.Thread(target=watch_space, daemon=True).start()
 
     closing = [getattr(signal, s) for s in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, s)]  # SIGHUP/SIGBREAK = ปิดหน้าต่าง
 
