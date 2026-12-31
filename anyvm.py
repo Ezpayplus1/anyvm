@@ -93,8 +93,8 @@ def new_mac():
     return "52:54:00:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(3))
 
 
-def validate(raw):
-    """ตรวจค่าจากฟอร์ม แล้วคืนเฉพาะช่องที่รู้จัก"""
+def validate(raw, had={}):
+    """ตรวจค่าจากฟอร์ม แล้วคืนเฉพาะช่องที่รู้จัก had คือดิสก์ข้อมูลที่ VM มีอยู่แล้ว"""
     vm = {k: str(raw.get(k) or "").strip() for k in ("name", "os", "arch", "firmware", "boot", "source", "netboot", "append", "get", "net", "ports", *FILES)}
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", vm["name"]):
         raise UserError("ชื่อใช้ได้เฉพาะ a-z 0-9 และ - ยาวไม่เกิน 31 ตัว")
@@ -108,14 +108,34 @@ def validate(raw):
     vm["ports"] = " ".join(f"{a}:{b}" for a, b in parse_ports(vm["ports"]))
     if vm["get"] and vm["get"] not in CATALOG:
         raise UserError("ไม่รู้จัก OS ที่ให้โหลด")
-    for key, low, high in (("cpus", 1, 256), ("ram", 16, 1 << 20), ("disk", 1, 1 << 16), ("data", 0, 1 << 16)):
+    for key, low, high in (("cpus", 1, 256), ("ram", 16, 1 << 20), ("disk", 1, 1 << 16)):
         try:
-            vm[key] = int(raw.get(key) or 0 if key == "data" else raw.get(key))
+            vm[key] = int(raw.get(key))
         except (TypeError, ValueError):
             raise UserError(f"ค่า {key} ต้องเป็นตัวเลข")
         if not low <= vm[key] <= high:
             raise UserError(f"ค่า {key} ต้องอยู่ระหว่าง {low} ถึง {high}")
-    vm["data"] = [vm["data"]] if vm["data"] else []  # ฟอร์มส่งมาทีละลูก ในไฟล์เก็บเป็นรายการขนาด
+    vm["data"] = {}  # ชื่อไฟล์ของดิสก์ข้อมูล -> ขนาดเป็น GB
+    rows = raw.get("data")
+    for row in rows if isinstance(rows, list) else [{"name": k, "size": v} for k, v in had.items()]:
+        try:
+            disk, size = str(row.get("name") or ""), int(row["size"])
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise UserError("ขนาดดิสก์ข้อมูลต้องเป็นตัวเลข")
+        if not 1 <= size <= 1 << 16:
+            raise UserError(f"ขนาดดิสก์ข้อมูลต้องอยู่ระหว่าง 1 ถึง {1 << 16} GB")
+        if disk and (disk not in had or disk in vm["data"]):
+            raise UserError("ไม่พบดิสก์นี้ใน VM ปิดหน้าต่างแล้วลองใหม่")
+        n = 1
+        while not disk:  # ไม่ใช้ชื่อของดิสก์ที่มีหรือกำลังลบ ไม่งั้นดิสก์ใหม่จะได้ข้อมูลเก่า
+            name = f"data{n if n > 1 else ''}"
+            if name not in had and name not in vm["data"] and not (HOME / vm["name"] / f"{name}.qcow2").exists():
+                disk = name
+            n += 1
+        vm["data"][disk] = size
+    limit = {"windows": 4, "legacy": 2}.get(vm["os"], 8)  # ช่อง SATA/IDE ที่เหลือ
+    if len(vm["data"]) > limit:
+        raise UserError(f"VM นี้มีดิสก์ข้อมูลได้ไม่เกิน {limit} ลูก")
     for key in ("source", *FILES):
         if vm[key]:
             path = Path(vm[key]).expanduser()
@@ -155,11 +175,23 @@ def validate(raw):
     return vm
 
 
+def disk_gb(path, default):
+    """ขนาดจริงจากหัวไฟล์ qcow2 เพราะดิสก์ที่นำเข้ามาอาจไม่ตรงกับที่กรอกไว้"""
+    try:
+        with open(path, "rb") as f:
+            return -(-int.from_bytes(f.read(32)[24:], "big") >> 30)
+    except OSError:
+        return default
+
+
 def read(path):
     vm = json.loads(path.read_text("utf-8"))
     vm["ports"] = re.sub(r"\b10080:80\b", "8080:80", vm.get("ports", ""))  # รุ่นก่อนตั้งพอร์ตที่เบราว์เซอร์บล็อกไว้
-    data = vm.get("data") or []
-    vm["data"] = data if isinstance(data, list) else [data]  # รุ่นก่อนมีได้ลูกเดียว
+    data = vm.get("data") or {}
+    if not isinstance(data, dict):  # รุ่นก่อนเก็บเป็นตัวเลขหรือรายการขนาด
+        data = {f"data{n if n > 1 else ''}": size for n, size in enumerate(data if isinstance(data, list) else [data], 1)}
+    vm["data"] = {name: disk_gb(path.with_name(name + ".qcow2"), size) for name, size in data.items()}
+    vm["disk"] = disk_gb(path.with_name("disk.qcow2"), vm["disk"])
     return vm
 
 
@@ -173,11 +205,6 @@ def save(vm):
     path = HOME / vm["name"] / "vm.json"
     path.with_suffix(".tmp").write_text(json.dumps(vm, ensure_ascii=False, indent=1), "utf-8")
     path.with_suffix(".tmp").replace(path)
-
-
-def data_files(vm):
-    """ไฟล์ของดิสก์ข้อมูลแต่ละลูก: data.qcow2, data2.qcow2, ... กับขนาดเป็น GB"""
-    return [(HOME / vm["name"] / f"data{n if n > 1 else ''}.qcow2", size) for n, size in enumerate(vm["data"], 1)]
 
 
 def find_firmware(vm, share):
@@ -258,10 +285,10 @@ def qemu_args(vm, port, tpm=False):
     disk = "virtio-blk-pci" if os_ == "linux" else "ide-hd,bus=ide.0" if x86 else "nvme,serial=anyvm"
     args += ["-drive", f"if=none,id=disk,format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(d / 'disk.qcow2')}",
              "-device", f"{disk},drive=disk,bootindex={index['disk']}"]
-    for n, (path, _) in enumerate(data_files(vm)):
+    for n, name in enumerate(vm["data"]):
         extra = "virtio-blk-pci" if os_ == "linux" else (f"ide-hd,bus=ide.{n},unit=1" if os_ == "legacy" else f"ide-hd,bus=ide.{n + 2}") if x86 else "nvme"
-        args += ["-drive", f"if=none,id={path.stem},format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(path)}",
-                 "-device", f"{extra},drive={path.stem},serial={path.stem}"]
+        args += ["-drive", f"if=none,id={name},format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(d / (name + '.qcow2'))}",
+                 "-device", f"{extra},drive={name},serial={name}"]
     if vm["iso"]:
         args += ["-drive", f"if=none,id=cd,media=cdrom,readonly=on,format=raw,file={q(vm['iso'])}",
                  "-device", f"{'ide-cd,bus=ide.1' if x86 else 'usb-storage'},drive=cd,bootindex={index['cdrom']}"]
@@ -397,13 +424,21 @@ def edit(name, raw):
     old = load(name)
     if alive(name):
         raise UserError("ปิด VM ก่อนแก้ไข")
-    vm = validate({**raw, **{k: old[k] for k in ("name", "os", "arch", "disk")}, "source": "", "get": "" if raw.get("iso") else old.get("get", "")})
+    vm = validate({**raw, **{k: old[k] for k in ("name", "os", "arch")}, "disk": old["disk"] if old["os"] == "macos" else raw.get("disk") or old["disk"],
+                   "source": "", "get": "" if raw.get("iso") else old.get("get", "")}, old["data"])
     vm["mac"] = old.get("mac") or new_mac()
-    limit = {"windows": 4, "legacy": 2}.get(vm["os"], 8)  # ช่อง SATA/IDE ที่เหลือ
-    if vm["data"] and len(old["data"]) >= limit:
-        raise UserError(f"VM นี้มีดิสก์ข้อมูลได้ไม่เกิน {limit} ลูก")
-    vm["data"] = old["data"] + vm["data"]  # ดิสก์เดิมไม่เปลี่ยนขนาดและไม่ถูกถอด
+    now, want = {"disk": old["disk"], **old["data"]}, {"disk": vm["disk"], **vm["data"]}
+    resized = [(HOME / name / f"{k}.qcow2", want[k], now[k]) for k in now if k in want and want[k] != now[k]]
+    if any(size < before for _, size, before in resized):
+        raise UserError("ลดขนาดดิสก์ไม่ได้ เพราะไฟล์ข้างในจะเสีย ให้เพิ่มดิสก์ใหม่ที่เล็กกว่า ย้ายไฟล์ แล้วค่อยลบลูกเดิม")
+    for path, size, _ in resized:
+        if path.exists():
+            done = subprocess.run([need("qemu-img", QEMU_HINT), "resize", "-f", "qcow2", str(path), f"{size}G"], capture_output=True, text=True)
+            if done.returncode:
+                raise UserError(done.stderr.strip() or "ขยายดิสก์ไม่สำเร็จ")
     save(vm)
+    for k in old["data"].keys() - vm["data"].keys():
+        (HOME / name / f"{k}.qcow2").unlink(missing_ok=True)
 
 
 def free_port():
@@ -446,7 +481,8 @@ def start(name):
         return
     if not (d / "disk.qcow2").exists():
         raise UserError("ดิสก์ยังสร้างไม่เสร็จหรือสร้างไม่สำเร็จ ดูบันทึกของ VM")
-    for path, size in data_files(vm):
+    for disk, size in vm["data"].items():
+        path = d / f"{disk}.qcow2"
         if path.exists():
             continue
         made = subprocess.run([need("qemu-img", QEMU_HINT), "create", "-f", "qcow2", str(d / "data.tmp"), f"{size}G"], capture_output=True, text=True)

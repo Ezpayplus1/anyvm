@@ -56,8 +56,12 @@
       <label>ชื่อ<input name="name" required pattern="[a-z0-9][a-z0-9\-]{0,30}" autocapitalize="none" autocomplete="off"><small>a-z 0-9 และ -</small></label>
       <label>RAM (MB)<input name="ram" type="number" min="16" required></label>
       <label>CPU (คอร์)<input name="cpus" type="number" min="1" required></label>
-      <label data-create>ขนาดดิสก์สูงสุด (GB)<input name="disk" type="number" min="1" required><small>ใช้พื้นที่จริงเท่าที่มีข้อมูล</small></label>
-      <label data-qemu>เพิ่มดิสก์ข้อมูล (GB)<input name="data" type="number" min="0" placeholder="ไม่เพิ่ม"><small id="datahelp"></small></label>
+      <label id="diskbox">ขนาดดิสก์ระบบสูงสุด (GB)<input name="disk" type="number" min="1" required><small>ใช้พื้นที่จริงเท่าที่มีข้อมูล ขยายทีหลังได้</small></label>
+      <div class="wide" data-qemu>
+       <div class="grid" id="disks"></div>
+       <button type="button" id="adddisk">เพิ่มดิสก์ข้อมูล</button>
+       <small>ดิสก์เปล่าอีกลูก เช่น สำหรับ NAS ขยายได้แต่ลดขนาดไม่ได้</small>
+      </div>
       <label>บูตจากอะไรก่อน<select name="boot">
         <option value="disk">ดิสก์ (ถ้าว่างจะไปตัวถัดไป)</option><option value="cdrom">ISO</option><option value="usb">USB</option>
         <option value="floppy">ดิสก์เก็ต</option><option value="net">เครือข่าย (PXE)</option><option value="recovery">macOS Recovery</option></select></label>
@@ -216,6 +220,16 @@ function choose(c) {
     $('note').append(a, data.windows11 ? ' แล้วเลือกไฟล์ด้านล่าง' : ' แล้วเลือกไฟล์ด้านล่าง เครื่องนี้ลง Windows 10 ได้ ส่วน Windows 11 ต้องรัน AnyVM บน Linux หรือ WSL2');
   }
 }
+function diskRow(name, size) {
+  const row = document.createElement('div'), l = document.createElement('label'), i = document.createElement('input'), n = document.createElement('small');
+  i.type = 'number'; i.min = 1; i.required = true; i.value = size;
+  n.textContent = name ? `ไฟล์ ${name}.qcow2 (S/N ${name})` : 'ดิสก์ใหม่';
+  l.append('ดิสก์ข้อมูล (GB)', i, n); row.dataset.name = name;
+  const del = button('ลบดิสก์นี้', () => row.remove(), 'danger'); del.type = 'button';
+  row.append(l, del); $('disks').append(row);
+  return i;
+}
+$('adddisk').onclick = () => diskRow('', 100).select();
 function open(vm) {
   editing = vm; choice = null;
   f.net.replaceChildren(new Option('แชร์เน็ตจากคอม (ใช้ได้ทันที)', ''), ...data.networks.map(n => new Option('วงเดียวกับคอม: ' + n, n)));
@@ -225,11 +239,11 @@ function open(vm) {
   $('save').textContent = vm ? 'บันทึก' : 'สร้างและเปิดเครื่อง';
   f.name.disabled = !!vm; $('more').open = !!vm; $('choices').hidden = !!vm; $('filebox').hidden = false;
   form.querySelectorAll('[data-create]').forEach(e => e.style.display = vm ? 'none' : '');
-  $('datahelp').textContent = vm?.data.length ? `มีแล้ว ${vm.data.length} ลูก: ${vm.data.map(g => g + ' GB').join(', ')} ใส่ขนาดเพื่อเพิ่มอีกลูก` : 'ดิสก์เปล่าอีกลูก เช่น สำหรับ NAS เพิ่มทีหลังได้อีก';
+  $('disks').replaceChildren(); $('diskbox').hidden = vm?.os === 'macos';
+  for (const [name, size] of Object.entries(vm?.data || {})) diskRow(name, size);
   if (vm) {
     form.querySelector('[data-custom]').hidden = true;
     for (const [k, v] of Object.entries(vm)) if (f[k]) f[k].value = v;
-    f.data.value = '';
     adapt();
   } else {
     // ตัวเลือกที่โหลดให้เองเป็นรุ่น Intel/AMD จึงไม่แสดงบนเครื่อง ARM
@@ -279,8 +293,11 @@ form.onsubmit = async e => {
   if (choice && !choice.get && choice.os !== 'macos' && !['iso', 'source', 'usb', 'floppy', 'netboot', 'kernel'].some(k => f[k].value)) {
     $('formerror').textContent = 'เลือกไฟล์ ISO ก่อน'; return;
   }
+  const rows = [...$('disks').children].map(r => ({ name: r.dataset.name, size: r.querySelector('input').value }));
+  const gone = Object.keys(editing?.data || {}).filter(k => !rows.some(r => r.name === k));
+  if (gone.length && !confirm(`ลบดิสก์ ${gone.join(', ')} และข้อมูลในนั้นถาวร? กู้คืนไม่ได้ ถ้า NAS ใช้ดิสก์นี้รวมกับลูกอื่นอยู่ ไฟล์ในลูกอื่นอาจเสียด้วย ต้องเอาออกจาก NAS ก่อน`)) return;
   $('save').disabled = true;
-  const body = { ...Object.fromEntries(new FormData(form)), name: f.name.value, ...(choice && { start: true, get: choice.get || '' }) };
+  const body = { ...Object.fromEntries(new FormData(form)), data: rows, name: f.name.value, ...(choice && { start: true, get: choice.get || '' }) };
   if (choice?.get) body.iso = '';
   try {
     await call(editing ? `/${editing.name}/edit` : '', body);

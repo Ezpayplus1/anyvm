@@ -51,19 +51,34 @@ class Args(unittest.TestCase):
     def test_data_disk(self):
         self.assertNotIn("data.qcow2", self.args())
         for os_, device in (("linux", "virtio-blk-pci"), ("windows", "ide-hd,bus=ide.2"), ("legacy", "ide-hd,bus=ide.0,unit=1")):
-            self.assertIn(f"{device},drive=data", self.args(os=os_, data="8"))
-        old = {**anyvm.validate({**BASE}), "data": 8}  # ไฟล์จากรุ่นก่อนเก็บเป็นตัวเลข
-        anyvm.save(old)
-        self.addCleanup((anyvm.HOME / "t" / "vm.json").unlink)
-        for add, expected in (("", [8]), ("20", [8, 20])):
-            anyvm.edit("t", {**BASE, "data": add})
-            self.assertEqual(anyvm.load("t")["data"], expected)
-        args = " ".join(anyvm.qemu_args(anyvm.load("t"), 5901))
-        self.assertIn("data.qcow2", args)
-        self.assertIn("data2.qcow2", args)
-        anyvm.save({**old, "os": "legacy", "data": [1, 1]})
+            self.assertIn(f"{device},drive=data", self.args(os=os_, data=[{"size": "8"}]))
         with self.assertRaises(anyvm.UserError):
-            anyvm.edit("t", {**BASE, "data": "1"})
+            self.args(os="legacy", data=[{"size": 1}] * 3)
+
+    def test_change_disks(self):
+        d, calls = anyvm.HOME / "t", []
+        self.addCleanup((d / "vm.json").unlink)
+        def disk(name, gb):
+            (d / name).write_bytes(bytes(24) + (gb << 30).to_bytes(8, "big"))
+            self.addCleanup((d / name).unlink, missing_ok=True)
+        for old, expected in ((8, {"data": 8}), ([8, 20], {"data": 8, "data2": 20}), (None, {})):  # ไฟล์จากรุ่นก่อน
+            anyvm.save({**anyvm.validate({**BASE}), "data": old})
+            self.assertEqual(anyvm.load("t")["data"], expected)
+        anyvm.save({**anyvm.validate({**BASE}), "data": [8, 20]})
+        for name, gb in (("disk.qcow2", 1), ("data.qcow2", 8), ("data2.qcow2", 20)):
+            disk(name, gb)
+        run = lambda argv, **kw: calls.append(argv[-2:]) or mock.Mock(returncode=0)
+        with mock.patch.object(anyvm.subprocess, "run", run):
+            anyvm.edit("t", {**BASE, "data": ""})  # หน้าเว็บรุ่นเก่าที่เปิดค้างไว้ต้องไม่ลบดิสก์
+            self.assertEqual((calls, len(anyvm.load("t")["data"])), ([], 2))
+            for bad in ([{"name": "data", "size": 4}], [{"name": "../x", "size": 9}], [{"name": "data", "size": "x"}], [{"name": "data", "size": 8}] * 2):
+                with self.assertRaises(anyvm.UserError):
+                    anyvm.edit("t", {**BASE, "data": bad})
+            self.assertTrue((d / "data2.qcow2").exists())
+            anyvm.edit("t", {**BASE, "disk": 5, "data": [{"name": "data2", "size": 30}, {"name": "", "size": 7}]})
+        self.assertEqual(calls, [[str(d / "disk.qcow2"), "5G"], [str(d / "data2.qcow2"), "30G"]])
+        self.assertFalse((d / "data.qcow2").exists())
+        self.assertEqual(list(anyvm.load("t")["data"]), ["data2", "data3"])  # ไม่ใช้ชื่อของลูกที่เพิ่งลบ
 
     def test_ports(self):
         self.assertIn("user,id=net,hostfwd=tcp::10022-:22,hostfwd=tcp::8080-:80", self.args(ports="22, 8080:80"))
