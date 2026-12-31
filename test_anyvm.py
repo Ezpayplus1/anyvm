@@ -52,10 +52,18 @@ class Args(unittest.TestCase):
         self.assertNotIn("data.qcow2", self.args())
         for os_, device in (("linux", "virtio-blk-pci"), ("windows", "ide-hd,bus=ide.2"), ("legacy", "ide-hd,bus=ide.0,unit=1")):
             self.assertIn(f"{device},drive=data", self.args(os=os_, data="8"))
-        anyvm.save(anyvm.validate({**BASE, "data": 8}))
+        old = {**anyvm.validate({**BASE}), "data": 8}  # ไฟล์จากรุ่นก่อนเก็บเป็นตัวเลข
+        anyvm.save(old)
         self.addCleanup((anyvm.HOME / "t" / "vm.json").unlink)
-        anyvm.edit("t", {**BASE, "data": ""})
-        self.assertEqual(anyvm.load("t")["data"], 8)
+        for add, expected in (("", [8]), ("20", [8, 20])):
+            anyvm.edit("t", {**BASE, "data": add})
+            self.assertEqual(anyvm.load("t")["data"], expected)
+        args = " ".join(anyvm.qemu_args(anyvm.load("t"), 5901))
+        self.assertIn("data.qcow2", args)
+        self.assertIn("data2.qcow2", args)
+        anyvm.save({**old, "os": "legacy", "data": [1, 1]})
+        with self.assertRaises(anyvm.UserError):
+            anyvm.edit("t", {**BASE, "data": "1"})
 
     def test_ports(self):
         self.assertIn("user,id=net,hostfwd=tcp::10022-:22,hostfwd=tcp::8080-:80", self.args(ports="22, 8080:80"))

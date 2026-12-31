@@ -115,6 +115,7 @@ def validate(raw):
             raise UserError(f"ค่า {key} ต้องเป็นตัวเลข")
         if not low <= vm[key] <= high:
             raise UserError(f"ค่า {key} ต้องอยู่ระหว่าง {low} ถึง {high}")
+    vm["data"] = [vm["data"]] if vm["data"] else []  # ฟอร์มส่งมาทีละลูก ในไฟล์เก็บเป็นรายการขนาด
     for key in ("source", *FILES):
         if vm[key]:
             path = Path(vm[key]).expanduser()
@@ -157,6 +158,8 @@ def validate(raw):
 def read(path):
     vm = json.loads(path.read_text("utf-8"))
     vm["ports"] = re.sub(r"\b10080:80\b", "8080:80", vm.get("ports", ""))  # รุ่นก่อนตั้งพอร์ตที่เบราว์เซอร์บล็อกไว้
+    data = vm.get("data") or []
+    vm["data"] = data if isinstance(data, list) else [data]  # รุ่นก่อนมีได้ลูกเดียว
     return vm
 
 
@@ -170,6 +173,11 @@ def save(vm):
     path = HOME / vm["name"] / "vm.json"
     path.with_suffix(".tmp").write_text(json.dumps(vm, ensure_ascii=False, indent=1), "utf-8")
     path.with_suffix(".tmp").replace(path)
+
+
+def data_files(vm):
+    """ไฟล์ของดิสก์ข้อมูลแต่ละลูก: data.qcow2, data2.qcow2, ... กับขนาดเป็น GB"""
+    return [(HOME / vm["name"] / f"data{n if n > 1 else ''}.qcow2", size) for n, size in enumerate(vm["data"], 1)]
 
 
 def find_firmware(vm, share):
@@ -250,10 +258,10 @@ def qemu_args(vm, port, tpm=False):
     disk = "virtio-blk-pci" if os_ == "linux" else "ide-hd,bus=ide.0" if x86 else "nvme,serial=anyvm"
     args += ["-drive", f"if=none,id=disk,format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(d / 'disk.qcow2')}",
              "-device", f"{disk},drive=disk,bootindex={index['disk']}"]
-    if vm.get("data"):
-        extra = "virtio-blk-pci" if os_ == "linux" else ("ide-hd,bus=ide.0,unit=1" if os_ == "legacy" else "ide-hd,bus=ide.2") if x86 else "nvme"
-        args += ["-drive", f"if=none,id=data,format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(d / 'data.qcow2')}",
-                 "-device", f"{extra},drive=data,serial=data"]
+    for n, (path, _) in enumerate(data_files(vm)):
+        extra = "virtio-blk-pci" if os_ == "linux" else (f"ide-hd,bus=ide.{n},unit=1" if os_ == "legacy" else f"ide-hd,bus=ide.{n + 2}") if x86 else "nvme"
+        args += ["-drive", f"if=none,id={path.stem},format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(path)}",
+                 "-device", f"{extra},drive={path.stem},serial={path.stem}"]
     if vm["iso"]:
         args += ["-drive", f"if=none,id=cd,media=cdrom,readonly=on,format=raw,file={q(vm['iso'])}",
                  "-device", f"{'ide-cd,bus=ide.1' if x86 else 'usb-storage'},drive=cd,bootindex={index['cdrom']}"]
@@ -391,7 +399,10 @@ def edit(name, raw):
         raise UserError("ปิด VM ก่อนแก้ไข")
     vm = validate({**raw, **{k: old[k] for k in ("name", "os", "arch", "disk")}, "source": "", "get": "" if raw.get("iso") else old.get("get", "")})
     vm["mac"] = old.get("mac") or new_mac()
-    vm["data"] = old.get("data") or vm["data"]  # มีดิสก์ข้อมูลแล้วไม่เปลี่ยนขนาดและไม่ถอด
+    limit = {"windows": 4, "legacy": 2}.get(vm["os"], 8)  # ช่อง SATA/IDE ที่เหลือ
+    if vm["data"] and len(old["data"]) >= limit:
+        raise UserError(f"VM นี้มีดิสก์ข้อมูลได้ไม่เกิน {limit} ลูก")
+    vm["data"] = old["data"] + vm["data"]  # ดิสก์เดิมไม่เปลี่ยนขนาดและไม่ถูกถอด
     save(vm)
 
 
@@ -435,11 +446,13 @@ def start(name):
         return
     if not (d / "disk.qcow2").exists():
         raise UserError("ดิสก์ยังสร้างไม่เสร็จหรือสร้างไม่สำเร็จ ดูบันทึกของ VM")
-    if vm.get("data") and not (d / "data.qcow2").exists():
-        made = subprocess.run([need("qemu-img", QEMU_HINT), "create", "-f", "qcow2", str(d / "data.tmp"), f"{vm['data']}G"], capture_output=True, text=True)
+    for path, size in data_files(vm):
+        if path.exists():
+            continue
+        made = subprocess.run([need("qemu-img", QEMU_HINT), "create", "-f", "qcow2", str(d / "data.tmp"), f"{size}G"], capture_output=True, text=True)
         if made.returncode:
             raise UserError(made.stderr.strip() or "สร้างดิสก์ข้อมูลไม่สำเร็จ")
-        (d / "data.tmp").replace(d / "data.qcow2")
+        (d / "data.tmp").replace(path)
     for outside, _ in [] if vm.get("net") else parse_ports(vm.get("ports", "")):
         with socket.socket() as s:
             if sys.platform != "win32":  # ไม่นับการเชื่อมต่อเก่าที่เพิ่งปิด ไม่งั้นปิดแล้วเปิด VM ทันทีไม่ได้ (บน Windows ตัวเลือกนี้มีความหมายอื่น)
