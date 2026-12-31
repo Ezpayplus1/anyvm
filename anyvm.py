@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """AnyVM: สร้างและเปิด VM ทุก OS ผ่านเบราว์เซอร์ โดยใช้ QEMU (และ Tart สำหรับ macOS บน Mac ชิป M)"""
-import argparse, base64, hashlib, hmac, http.server, json, os, platform, re, secrets, shutil
+import argparse, gzip, base64, hashlib, hmac, http.server, json, os, platform, re, secrets, shutil
 import signal, socket, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, webbrowser
 from pathlib import Path
 
@@ -16,6 +16,7 @@ CATALOG = {
     "ubuntu": ("https://releases.ubuntu.com/26.04/SHA256SUMS", r"ubuntu-[\d.]+-desktop-amd64\.iso"),
     "lubuntu": ("https://cdimage.ubuntu.com/lubuntu/releases/26.04/release/SHA256SUMS", r"lubuntu-[\d.]+-desktop-amd64\.iso"),
     "netboot": ("https://github.com/netbootxyz/netboot.xyz/releases/latest/download/netboot.xyz-sha256-checksums.txt", r"netboot\.xyz\.iso"),
+    "tinynas": ("https://github.com/Ezpayplus1/tinynas/releases/latest/download/SHA256SUMS", r"tinynas-[\d.]+\.img\.gz"),  # ดิสก์ที่ติดตั้งมาแล้ว
 }
 running = {}  # name -> {"p": Popen, "kind": "run" | "create", "port", "password", "get"}
 lock = threading.RLock()
@@ -370,6 +371,10 @@ def after(p, d, done):
     threading.Thread(target=wait, daemon=True).start()
 
 
+def download_path(key):
+    return HOME / "images" / (key + (".img" if CATALOG[key][1].endswith("gz") else ".iso"))
+
+
 def fetch(key, dest):
     """โหลด ISO ทางการ ต่อจากเดิมได้ถ้าเน็ตหลุด และตรวจ checksum ก่อนใช้"""
     sums, pattern = CATALOG[key]
@@ -418,7 +423,14 @@ def fetch(key, dest):
     if actual.hexdigest() != digest:
         part.unlink()
         sys.exit("ไฟล์ที่โหลดเสียหาย กดเปิดเครื่องเพื่อโหลดใหม่")
-    part.replace(dest)
+    if name.endswith(".gz"):
+        raw = Path(dest + ".raw.part")
+        with gzip.open(part) as src, open(raw, "wb") as out:
+            shutil.copyfileobj(src, out)
+        raw.replace(dest)
+        part.unlink()
+    else:
+        part.replace(dest)
 
 
 def check_unused(paths):
@@ -480,15 +492,24 @@ def start(name):
     if alive(name):
         raise UserError("VM นี้กำลังทำงานอยู่")
     if vm.get("get"):
-        iso = HOME / "images" / (vm["get"] + ".iso")
-        if not iso.exists():
+        got = download_path(vm["get"])
+        if not got.exists():
             if any(e.get("get") == vm["get"] and alive(n) for n, e in running.items()):
                 raise UserError("VM อีกตัวกำลังโหลดไฟล์นี้อยู่ รอให้เสร็จแล้วกดเปิดเครื่อง")
-            p = spawn([sys.executable, str(HERE / "anyvm.py"), "--fetch", vm["get"], str(iso)], d / "log.txt")
+            p = spawn([sys.executable, str(HERE / "anyvm.py"), "--fetch", vm["get"], str(got)], d / "log.txt")
             running[name] = {"p": p, "kind": "create", "get": vm["get"]}
             return after(p, d, lambda: start(name))
-        vm["iso"], vm["get"] = str(iso), ""
-        save(vm)
+        if got.suffix == ".img":  # นำเข้าแทนดิสก์เปล่า แล้วลบ เพื่อให้ VM ตัวต่อไปได้รุ่นล่าสุด
+            done = subprocess.run([need("qemu-img", QEMU_HINT), "convert", "-f", "raw", "-O", "qcow2", str(got), str(d / "disk.tmp")], capture_output=True, text=True)
+            if done.returncode:
+                raise UserError(done.stderr.strip() or "นำเข้าดิสก์ไม่สำเร็จ")
+            (d / "disk.tmp").replace(d / "disk.qcow2")
+            vm["get"] = ""
+            save(vm)
+            got.unlink()
+        else:
+            vm["iso"], vm["get"] = str(got), ""
+            save(vm)
     if vm["iso"] and not Path(vm["iso"]).exists():
         vm["iso"] = ""  # ลบ ISO ทิ้งหลังติดตั้งแล้วก็ยังเปิด VM ได้
     if vm["os"] == "macos":
@@ -577,7 +598,7 @@ def delete(name):
             raise UserError(done.stderr.strip())
     shutil.rmtree(HOME / name)
     if vm.get("get") and not any(e.get("get") == vm["get"] and alive(n) for n, e in running.items()):
-        (HOME / "images" / (vm["get"] + ".iso.part")).unlink(missing_ok=True)
+        Path(f"{download_path(vm['get'])}.part").unlink(missing_ok=True)
     running.pop(name, None)
 
 

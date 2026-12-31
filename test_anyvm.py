@@ -1,5 +1,5 @@
 """python3 -m unittest: ไม่ต้องมี QEMU หรือ Mac"""
-import hashlib, http.client, http.server, io, json, os, sys, tempfile, threading, time, unittest
+import gzip, hashlib, http.client, http.server, io, json, os, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -200,14 +200,14 @@ class Web(unittest.TestCase):
 class Fetch(unittest.TestCase):
     DATA = os.urandom(3 << 20)
 
-    def run_fetch(self, digest):
+    def run_fetch(self, digest, ext="iso"):
         test = self
 
         class Flaky(http.server.BaseHTTPRequestHandler):
             """ส่งครึ่งแรกแล้วตัดสาย ครั้งต่อไปต้องขอต่อจากเดิม"""
             def do_GET(self):
                 if self.path.endswith("SUMS"):
-                    body = f"{'0' * 64} *os-1.9.iso\n{digest} *os-1.10.iso\n".encode()
+                    body = f"{'0' * 64} *os-1.9.{ext}\n{digest} *os-1.10.{ext}\n".encode()
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
@@ -227,7 +227,7 @@ class Fetch(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         dest = str(anyvm.HOME / "images" / "os.iso")
-        with mock.patch.dict(anyvm.CATALOG, {"os": (f"http://127.0.0.1:{server.server_port}/SUMS", r"os-[\d.]+\.iso")}), \
+        with mock.patch.dict(anyvm.CATALOG, {"os": (f"http://127.0.0.1:{server.server_port}/SUMS", r"os-[\d.]+\." + ext)}), \
                 mock.patch.object(anyvm.time, "sleep"), mock.patch.object(anyvm, "say"), \
                 mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1"}):
             anyvm.fetch("os", dest)
@@ -238,6 +238,13 @@ class Fetch(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), self.DATA)
         self.assertEqual(self.asked, [("/os-1.10.iso", 0), ("/os-1.10.iso", 2 << 20)])
         dest.unlink()
+
+    def test_packed_disk_is_unpacked(self):
+        self.DATA = gzip.compress(DISK := os.urandom(3 << 20))
+        dest = self.run_fetch(hashlib.sha256(self.DATA).hexdigest(), "img.gz")
+        self.assertEqual(dest.read_bytes(), DISK)
+        dest.unlink()
+        self.assertEqual([p.name for p in (anyvm.HOME / "images").glob("os.iso*")], [])
 
     def test_corrupt_file_is_removed(self):
         with self.assertRaises(SystemExit):
