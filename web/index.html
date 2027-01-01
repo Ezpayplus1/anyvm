@@ -30,6 +30,7 @@
   label { display: grid; gap: 2px; align-content: start } .wide { grid-column: 1 / -1 }
   input, select { font: inherit; padding: 8px; min-height: 44px; width: 100%; box-sizing: border-box }
   small { opacity: .75 } details { padding: 4px 0 } details label { margin-top: 10px }
+  .shot { margin-top: 8px } .shot span { flex: 1 1 200px }
   [role=alert] { color: var(--bad); margin: 0 } [hidden] { display: none !important }
 </style>
 <header><h1>AnyVM</h1><button class="main" id="new" disabled>สร้าง VM</button></header>
@@ -68,7 +69,7 @@
       <label data-qemu>อินเทอร์เน็ต<select name="net"></select><small id="nethelp"></small></label>
       <label data-qemu id="portbox">ให้เครื่องอื่นในบ้านเข้า VM<input name="ports" autocomplete="off" placeholder="เช่น 22 3389"><small>พอร์ตใน VM: 22 = SSH, 3389 = รีโมต Windows, 80 = เว็บ ใช้ได้ทั้ง Wi-Fi และสายแลน</small></label>
       <label data-qemu>เฟิร์มแวร์<select name="firmware">
-        <option value="uefi">UEFI</option><option value="secure">UEFI + Secure Boot</option><option value="bios">BIOS (Legacy)</option></select></label>
+        <option value="uefi">UEFI</option><option value="secure">UEFI + Secure Boot</option><option value="bios">BIOS (Legacy)</option></select><small>อย่าเปลี่ยนหลังติดตั้ง OS แล้ว ไม่งั้นจะบูตไม่เจอ</small></label>
      </div>
      <details data-qemu><summary>วิธีบูตอื่น</summary>
       <p><small>ใส่ชื่อไฟล์ใน <code id="dir"></code> หรือที่อยู่เต็มของไฟล์บนเครื่องที่รันโปรแกรมนี้</small></p>
@@ -113,8 +114,8 @@ async function call(path, body) {
   if (!r.ok) throw new Error(json.error);
   return json;
 }
-async function act(name, action) {
-  try { await call(`/${name}/${action}`, {}); $('error').textContent = ''; } catch (e) { $('error').textContent = e.message; }
+async function act(name, action, body = {}) {
+  try { await call(`/${name}/${action}`, body); $('error').textContent = ''; } catch (e) { $('error').textContent = e.message; }
   await refresh();
 }
 async function boot(vm) {
@@ -128,18 +129,42 @@ function button(text, onclick, cls = '') {
   b.textContent = text; b.onclick = onclick; b.className = cls;
   return b;
 }
+function newName(name) {
+  let n = 2;
+  while (data.vms.some(v => v.name === `${name}-${n}`)) n++;
+  return `${name}-${n}`;
+}
+function more(vm) {
+  const el = document.createElement('details'), s = document.createElement('summary'), row = document.createElement('div');
+  el.dataset.vm = vm.name + ':more'; row.className = 'row';
+  s.textContent = 'สแนปช็อต โคลน ส่งออก' + (vm.snapshots.length ? ` (${vm.snapshots.length} สแนปช็อต)` : '');
+  const ask = (text, value, run) => { const answer = prompt(text, value); if (answer) run(answer); };
+  row.append(button('บันทึกสแนปช็อต', () => ask('ชื่อสแนปช็อต เช่น ก่อนลงโปรแกรม', '', title => act(vm.name, 'snapshot', { title }))),
+    button('โคลน', () => ask('ชื่อ VM ตัวใหม่ (a-z 0-9 และ -)', newName(vm.name), to => act(vm.name, 'clone', { to }))),
+    button('ส่งออกเป็น VMDK', () => act(vm.name, 'export')));
+  el.append(s, row);
+  for (const shot of vm.snapshots) {
+    const line = document.createElement('div'), t = document.createElement('span');
+    line.className = 'row shot'; t.textContent = `${shot.title} · ${new Date(shot.time * 1000).toLocaleString('th-TH', { dateStyle: 'medium', timeStyle: 'short' })}`;
+    line.append(t, button('ย้อนกลับ', () => confirm(`ย้อน ${vm.name} กลับไปที่ "${shot.title}"? งานและการตั้งค่าหลังจากนั้นในทุกดิสก์จะหาย กู้คืนไม่ได้`) && act(vm.name, 'revert', { id: shot.id })),
+      button('ลบสแนปช็อต', () => confirm(`ลบสแนปช็อต "${shot.title}"? ข้อมูลปัจจุบันของ VM ไม่หาย แต่จะย้อนกลับไปจุดนี้ไม่ได้อีก`) && act(vm.name, 'forget', { id: shot.id }), 'danger'));
+    el.append(line);
+  }
+  return el;
+}
 function card(vm) {
   const el = document.createElement('article'), row = document.createElement('div');
   const h = document.createElement('h2'), meta = document.createElement('p');
   h.textContent = vm.name;
   meta.className = 'meta' + (vm.state === 'running' ? ' on' : '');
-  meta.textContent = `${STATE[vm.state]} · ${OS[vm.os]} · RAM ${vm.ram} MB · ${vm.cpus} คอร์`;
+  meta.textContent = `${vm.paused ? 'หยุดชั่วคราว' : STATE[vm.state]} · ${OS[vm.os]} · RAM ${vm.ram} MB · ${vm.cpus} คอร์`;
   row.className = 'row';
   if (vm.screen) {
     const a = document.createElement('a');
     a.className = 'btn main'; a.href = vm.screen; a.target = '_blank'; a.textContent = 'เปิดหน้าจอ';
     row.append(a);
   }
+  if (vm.state === 'running' && vm.os !== 'macos') row.append(vm.paused ? button('ทำต่อ', () => act(vm.name, 'resume')) : button('หยุดชั่วคราว', () => act(vm.name, 'pause')));
   if (vm.state === 'running') row.append(button('ปิดเครื่อง', () => act(vm.name, 'shutdown')));
   if (vm.state === 'stopped') row.append(button('เปิดเครื่อง', () => boot(vm), 'main'), button('ตั้งค่า', () => open(vm)),
     button('ลบ', () => confirm(`ลบ ${vm.name} และข้อมูลในดิสก์ทั้งหมด? กู้คืนไม่ได้`) && act(vm.name, 'delete'), 'danger'));
@@ -177,7 +202,13 @@ function card(vm) {
     w.className = 'danger'; w.textContent = 'ไม่สำเร็จ: ' + (vm.log.trim().split('\n').pop() || 'ลองเปิดเครื่องอีกครั้ง');
     el.append(w);
   }
+  if (vm.note) {
+    const w = document.createElement('p');
+    w.className = 'note'; w.textContent = vm.note;
+    el.append(w);
+  }
   el.append(row);
+  if (vm.state === 'stopped' && vm.os !== 'macos') el.append(more(vm));
   if (vm.log.trim()) {
     const d = document.createElement('details'), s = document.createElement('summary'), p = document.createElement('pre');
     s.textContent = 'บันทึก'; p.textContent = vm.log; d.dataset.vm = vm.name; d.append(s, p); el.append(d);
@@ -220,9 +251,7 @@ function choose(c) {
     while (data.vms.some(v => ` ${v.ports}`.includes(` ${port}:`))) port++;
     f.ports.value = port + ':80'; diskRow('', newDisk());
   }
-  let name = c.id, n = 2;
-  while (data.vms.some(v => v.name === name)) name = c.id + '-' + n++;
-  f.name.value = name;
+  f.name.value = data.vms.some(v => v.name === c.id) ? newName(c.id) : c.id;
   $('filebox').hidden = !!c.get;
   form.querySelector('[data-custom]').hidden = !c.custom;
   $('note').textContent = c.note || (c.custom ? 'เลือกไฟล์ ISO แล้วบอกชนิดของระบบ' : '');

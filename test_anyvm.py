@@ -13,7 +13,8 @@ BASE = {"name": "t", "os": "linux", "arch": "x86_64", "firmware": "bios", "boot"
 class Args(unittest.TestCase):
     def setUp(self):
         self.enter = [mock.patch.object(anyvm, "need", lambda p, h: "/usr/bin/" + p),
-                      mock.patch.object(anyvm, "find_firmware", lambda vm, share: (Path("/code.fd"), Path(__file__)))]
+                      mock.patch.object(anyvm, "find_firmware", lambda vm, share: (Path("/code.fd"), Path(__file__))),
+                      mock.patch.object(anyvm, "qemu_share", lambda exe: Path("/share"))]
         for p in self.enter:
             p.start()
             self.addCleanup(p.stop)
@@ -71,6 +72,19 @@ class Args(unittest.TestCase):
         with self.assertRaises(anyvm.UserError):
             self.args(os="legacy", data=[{"size": 1}] * 3)
 
+    def test_boots_from_data_disk_with_the_os(self):
+        d = anyvm.HOME / "t"
+        args = lambda **kw: " ".join(anyvm.qemu_args({**anyvm.validate({**BASE, **kw}), "data": {"data": 1, "data2": 1}}, 5901))
+        for name in ("disk", "data", "data2"):
+            self.addCleanup((d / f"{name}.qcow2").unlink)
+            (d / f"{name}.qcow2").write_bytes(b"")
+        self.assertIn("drive=disk,bootindex=1", args())  # ว่างทุกลูก: ยังไม่ได้ติดตั้ง
+        (d / "data2.qcow2").write_bytes(bytes(1 << 20))
+        self.assertIn("serial=data2,bootindex=1", args())
+        self.assertIn("serial=data2,bootindex=2", args(boot="net"))
+        (d / "disk.qcow2").write_bytes(bytes(1 << 20))
+        self.assertIn("drive=disk,bootindex=1", args())
+
     def test_change_disks(self):
         d, calls = anyvm.HOME / "t", []
         self.addCleanup((d / "vm.json").unlink)
@@ -125,12 +139,105 @@ class Args(unittest.TestCase):
         self.assertEqual((made, (d / "disk.qcow2").read_text()), (["convert"], "nas with settings"))
         self.assertEqual((mine.read_text(), (d / "download.img").exists()), ("mine", False))
 
+    def machine(self, name, **kw):
+        """VM ที่ปิดอยู่ พร้อมดิสก์และค่า UEFI ปลอม"""
+        d = anyvm.HOME / name
+        d.mkdir()
+        self.addCleanup(anyvm.shutil.rmtree, d, ignore_errors=True)
+        anyvm.save({**anyvm.validate({**BASE, "name": name, **kw}), "mac": "old"})
+        for k in ("disk", *anyvm.load(name)["data"]):
+            (d / f"{k}.qcow2").write_bytes(bytes(24) + (1 << 30).to_bytes(8, "big") + k.encode())
+        (d / "vars-uefi.fd").write_text("vars")
+        return d
+
+    def test_snapshots(self):
+        d, tags = self.machine("s", data=[{"size": 1}]), {}
+
+        def img(*args):  # จำว่าดิสก์ไหนมีสแนปช็อตอะไร
+            if broken and args[1] == "-c" and args[-1].name == broken:
+                raise anyvm.UserError("disk full")
+            have = tags.setdefault(args[-1].name, [])
+            if args[1] in ("-c", "-d"):
+                (have.append if args[1] == "-c" else have.remove)(args[2])
+            calls.append((args[1], args[-1].name))
+            return " ".join(have)
+        broken, calls = "disk.qcow2", []
+        with mock.patch.object(anyvm, "qemu_img", img), mock.patch.object(anyvm, "check_unused"):
+            with self.assertRaises(anyvm.UserError):  # ทำได้ไม่ครบทุกดิสก์ ต้องไม่เหลือค้าง
+                anyvm.snapshot("s", "x")
+            self.assertEqual((anyvm.snapshots("s"), any(tags.values())), ({}, False))
+            broken = ""
+            anyvm.snapshot("s", "ก่อนแก้")
+            tag, = anyvm.snapshots("s")
+            (d / "vars-uefi.fd").write_text("changed")
+            with self.assertRaises(anyvm.UserError):  # สแนปช็อตยังใช้ดิสก์นี้
+                anyvm.edit("s", {**BASE, "data": [], "remove": ["data"]})
+            anyvm.edit("s", {**BASE, "ram": 999, "data": [{"name": "data", "size": 1}, {"size": 1}]})
+            (d / "data2.qcow2").write_text("files")
+            calls.clear()
+            with self.assertRaises(anyvm.UserError):  # data2 เพิ่มทีหลัง ห้ามทิ้งเงียบ ๆ
+                anyvm.revert("s", tag)
+            self.assertNotIn("-a", [c[0] for c in calls])
+            anyvm.edit("s", {**BASE, "ram": 999, "data": [{"name": "data", "size": 1}], "remove": ["data2"]})
+            anyvm.revert("s", tag)
+            self.assertEqual([c[1] for c in calls if c[0] == "-a"], ["data.qcow2", "disk.qcow2"])
+            self.assertEqual((anyvm.load("s")["ram"], (d / "vars-uefi.fd").read_text()), (512, "vars"))
+            anyvm.drop_snapshot(d, tag)
+        self.assertEqual((anyvm.snapshots("s"), any(tags.values())), ({}, False))
+
+    def test_clone_and_export(self):
+        d, go = self.machine("c", data=[{"size": 1}], ports="80 22"), threading.Event()
+        self.addCleanup(anyvm.shutil.rmtree, anyvm.HOME / "c2", ignore_errors=True)
+
+        def spawn(argv, log):
+            p = mock.Mock(code=None)
+            p.poll = lambda: p.code
+
+            def wait():
+                go.wait(5)
+                Path(argv[-1]).write_bytes(Path(argv[-2]).read_bytes())
+                p.code = 0
+                return 0
+            p.wait = wait
+            return p
+
+        def finish(name):
+            go.set()
+            for _ in range(200):
+                with anyvm.lock:
+                    if not anyvm.alive(name) and not list(anyvm.HOME.glob("c*/*.tmp")) and not (d / "export").exists():
+                        return go.clear()
+                time.sleep(0.02)
+            self.fail("คัดลอกไม่เสร็จ")
+        with mock.patch.object(anyvm, "spawn", spawn), mock.patch.object(anyvm, "check_unused"), mock.patch.dict(anyvm.running, clear=True):
+            anyvm.clone("c", "c2")
+            for busy in (lambda: anyvm.start("c"), lambda: anyvm.delete("c"), lambda: anyvm.start("c2"), lambda: anyvm.clone("c", "../x")):
+                with self.assertRaises(anyvm.UserError):
+                    busy()
+            finish("c2")
+            new = anyvm.load("c2")
+            self.assertEqual((new["name"], new["ports"]), ("c2", "8081:80 10023:22"))
+            self.assertNotEqual(new["mac"], "old")
+            for f in ("disk.qcow2", "data.qcow2", "vars-uefi.fd"):
+                self.assertEqual((anyvm.HOME / "c2" / f).read_bytes(), (d / f).read_bytes())
+            anyvm.export("c")
+            finish("c")
+            files = sorted((anyvm.HOME / "images").glob("c-*.vmdk"))
+            self.assertEqual([f.name.split("-")[-1] for f in files], ["data.vmdk", "disk.vmdk"])
+            self.assertIn(str(files[0]), anyvm.running["c"]["note"])
+            for f in files:
+                f.unlink()
+
     def test_resume_after_full_disk(self):
         vm, tart = mock.Mock(), mock.Mock()
         with mock.patch.dict(anyvm.running, {"a": {"p": vm, "port": 5900}, "m": {"p": tart}}, clear=True):
             for free in (9, 0, 0, 9, 9):
                 anyvm.resume_after_full(free)
-        vm.stdin.write.assert_called_once_with(b"cont\n")
+            vm.stdin.write.assert_called_once_with(b"    cont\n")
+            anyvm.running["a"]["paused"] = True  # ผู้ใช้หยุดไว้เอง ห้ามเปิดต่อให้
+            for free in (0, 9):
+                anyvm.resume_after_full(free)
+        vm.stdin.write.assert_called_once()
         tart.stdin.write.assert_not_called()
 
     def test_ports(self):

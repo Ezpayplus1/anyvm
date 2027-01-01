@@ -16,6 +16,9 @@ if ! command -v qemu-system-x86_64 >/dev/null || ! command -v qemu-img >/dev/nul
         exit 1
     fi
 fi
+if command -v apt-get >/dev/null && [ ! -e /usr/share/OVMF ]; then  # มี QEMU อยู่แล้วแต่ไม่มี UEFI
+    sudo apt-get install -y ovmf
+fi
 if [ -e /dev/kvm ] && [ ! -w /dev/kvm ]; then
     echo "เปิดสิทธิ์ใช้ตัวเร่ง VM (KVM)"
     sudo usermod -aG kvm "$(id -un)"

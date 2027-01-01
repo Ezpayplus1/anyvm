@@ -98,11 +98,15 @@ def new_mac():
     return "52:54:00:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(3))
 
 
+def check_name(name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", name):
+        raise UserError("ชื่อใช้ได้เฉพาะ a-z 0-9 และ - ยาวไม่เกิน 31 ตัว")
+
+
 def validate(raw, had={}):
     """ตรวจค่าจากฟอร์ม แล้วคืนเฉพาะช่องที่รู้จัก had คือดิสก์ข้อมูลที่ VM มีอยู่แล้ว"""
     vm = {k: str(raw.get(k) or "").strip() for k in ("name", "os", "arch", "firmware", "boot", "source", "netboot", "append", "get", "net", "ports", *FILES)}
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", vm["name"]):
-        raise UserError("ชื่อใช้ได้เฉพาะ a-z 0-9 และ - ยาวไม่เกิน 31 ตัว")
+    check_name(vm["name"])
     for key, allowed in (("os", OSES), ("arch", ("x86_64", "aarch64")), ("firmware", FIRMWARE), ("boot", BOOT)):
         if vm[key] not in allowed:
             raise UserError(f"ค่า {key} ไม่ถูกต้อง")
@@ -224,6 +228,7 @@ def find_firmware(vm, share):
                  (fedora / "OVMF_CODE.secboot.fd", fedora / "OVMF_VARS.secboot.fd")]
     else:
         pairs = [(ovmf / "OVMF_CODE_4M.fd", ovmf / "OVMF_VARS_4M.fd"),
+                 (ovmf / "OVMF_CODE.fd", ovmf / "OVMF_VARS.fd"),
                  (fedora / "OVMF_CODE.fd", fedora / "OVMF_VARS.fd"),
                  (arch / "OVMF_CODE.4m.fd", arch / "OVMF_VARS.4m.fd"),
                  (share / "edk2-x86_64-code.fd", share / "edk2-i386-vars.fd")]
@@ -233,7 +238,18 @@ def find_firmware(vm, share):
     code = share / "edk2-x86_64-code.fd"
     if vm["arch"] == "x86_64" and vm["firmware"] == "uefi" and code.is_file():  # QEMU 11.2 ขึ้นไปบน Windows และ Mac
         return code, None
-    raise UserError("ไม่พบเฟิร์มแวร์ UEFI" + (" แบบ Secure Boot (มีบน Linux ที่ติดตั้งแพ็กเกจ ovmf)" if vm["firmware"] == "secure" else ""))
+    if vm["firmware"] == "secure":
+        raise UserError("ไม่พบเฟิร์มแวร์ UEFI แบบ Secure Boot (มีบน Linux ที่ติดตั้งแพ็กเกจ ovmf)")
+    raise UserError("ไม่พบเฟิร์มแวร์ UEFI " + ("ติดตั้ง QEMU ใหม่จาก qemu.org" if sys.platform == "win32" else "ติดตั้งแพ็กเกจ ovmf หรือ edk2-ovmf (ARM: qemu-efi-aarch64)") + " แล้วลองใหม่")
+
+
+def qemu_share(exe):
+    """โฟลเดอร์ข้อมูลของ QEMU ถ้าไม่อยู่ที่ปกติ (เช่น Scoop, MSYS2) ให้ถาม QEMU เอง"""
+    share = Path(exe).parent / "share" if sys.platform == "win32" else Path(exe).resolve().parent.parent / "share/qemu"
+    if share.is_dir():
+        return share
+    listed = subprocess.run([exe, "-L", "help"], capture_output=True, text=True).stdout.splitlines()
+    return next((Path(p) for p in listed if (Path(p) / "bios-256k.bin").is_file()), share)
 
 
 def qemu_args(vm, port, tpm=False):
@@ -264,7 +280,7 @@ def qemu_args(vm, port, tpm=False):
         args += ["-rtc", "base=localtime"]
 
     if vm["firmware"] != "bios":
-        code, blank_vars = find_firmware(vm, Path(exe).resolve().parent.parent / "share/qemu" if sys.platform != "win32" else Path(exe).parent / "share")
+        code, blank_vars = find_firmware(vm, qemu_share(exe))
         nvram = d / f"vars-{vm['firmware']}.fd"
         if not nvram.exists():
             if blank_vars:
@@ -289,9 +305,14 @@ def qemu_args(vm, port, tpm=False):
         if sys.platform != "win32":  # คืน RAM ที่ guest ไม่ใช้ให้เครื่องจริง (QEMU บน Windows ทำไม่ได้และจะเขียน error ไม่หยุด)
             args += ["-device", "virtio-balloon-pci,free-page-reporting=on"]
 
-    order = ["disk", "cdrom", "usb", "floppy", "net"]
-    order.remove(vm["boot"])
-    index = {b: i for i, b in enumerate([vm["boot"], *order], 1)}  # 0 สงวนไว้ให้ -kernel
+    # ถ้าผู้ใช้ติดตั้ง OS ลงดิสก์ข้อมูล ดิสก์ระบบจะว่าง (ไม่ถึง 1 MB) ให้บูตดิสก์ข้อมูลที่มีของก่อน เพราะ BIOS ลองแค่ดิสก์ลูกแรก
+    used = [k for k in ("disk", *vm["data"]) if (d / f"{k}.qcow2").exists() and (d / f"{k}.qcow2").stat().st_size >= 1 << 20]
+    first = "disk" if "disk" in used or not used else used[0]
+    order = [first] + [b for b in ("disk", "cdrom", "usb", "floppy", *vm["data"], "net") if b != first]
+    if vm["boot"] != "disk":
+        order.remove(vm["boot"])
+        order.insert(0, vm["boot"])
+    index = {b: i for i, b in enumerate(order, 1)}  # 0 สงวนไว้ให้ -kernel
 
     disk = "virtio-blk-pci" if os_ == "linux" else "ide-hd,bus=ide.0" if x86 else "nvme,serial=anyvm"
     args += ["-drive", f"if=none,id=disk,format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(d / 'disk.qcow2')}",
@@ -299,7 +320,7 @@ def qemu_args(vm, port, tpm=False):
     for n, name in enumerate(vm["data"]):
         extra = "virtio-blk-pci" if os_ == "linux" else (f"ide-hd,bus=ide.{n},unit=1" if os_ == "legacy" else f"ide-hd,bus=ide.{n + 2}") if x86 else "nvme"
         args += ["-drive", f"if=none,id={name},format=qcow2,discard=unmap,detect-zeroes=unmap,file={q(d / (name + '.qcow2'))}",
-                 "-device", f"{extra},drive={name},serial={name}"]
+                 "-device", f"{extra},drive={name},serial={name},bootindex={index[name]}"]
     if vm["iso"]:
         args += ["-drive", f"if=none,id=cd,media=cdrom,readonly=on,format=raw,file={q(vm['iso'])}",
                  "-device", f"{'ide-cd,bus=ide.1' if x86 else 'usb-storage'},drive=cd,bootindex={index['cdrom']}"]
@@ -341,12 +362,17 @@ def alive(name):
     return entry if entry and entry["p"].poll() is None else None
 
 
+def new_dir(name):
+    check_name(name)
+    if name == "images" or (HOME / name).exists():
+        raise UserError("มีชื่อนี้อยู่แล้ว")
+    return HOME / name
+
+
 def create(raw):
     vm = validate(raw)
     vm["mac"] = new_mac()  # ถ้าซ้ำกันในวง LAN เดียวกันจะแย่ง IP กัน
-    d = HOME / vm["name"]
-    if vm["name"] == "images" or d.exists():
-        raise UserError("มีชื่อนี้อยู่แล้ว")
+    d = new_dir(vm["name"])
     if vm["os"] == "macos":
         argv = [need("tart", "ติดตั้งด้วย brew install openai/tools/tart"), "create", "anyvm-" + vm["name"],
                 "--from-ipsw", vm["iso"] or "latest", "--disk-size", str(vm["disk"])]
@@ -377,6 +403,8 @@ def after(p, d, done):
                     running[d.name]["failed"] = True
                     with open(d / "log.txt", "a", encoding="utf-8") as log:
                         log.write(f"\n{e}\n")
+        else:
+            shutil.rmtree(d / "export", ignore_errors=True)  # ไฟล์ส่งออกที่ยังไม่เสร็จ
     threading.Thread(target=wait, daemon=True).start()
 
 
@@ -447,6 +475,7 @@ def qemu_img(*args):
     done = subprocess.run([need("qemu-img", QEMU_HINT), *map(str, args)], capture_output=True, text=True)
     if done.returncode:
         raise UserError(done.stderr.strip() or "จัดการไฟล์ดิสก์ไม่สำเร็จ")
+    return done.stdout
 
 
 def check_unused(paths):
@@ -478,6 +507,9 @@ def edit(name, raw):
     resized = [(HOME / name / f"{k}.qcow2", want[k], now[k]) for k in now if k in want and want[k] != now[k]]
     if any(size < before for _, size, before in resized):
         raise UserError("ลดขนาดดิสก์ไม่ได้ เพราะไฟล์ข้างในจะเสีย ให้เพิ่มดิสก์ใหม่ที่เล็กกว่า ย้ายไฟล์ แล้วค่อยลบลูกเดิม")
+    for shot in snapshots(name).values():
+        if gone & shot["vm"]["data"].keys():
+            raise UserError(f"สแนปช็อต {shot['title']} ใช้ดิสก์นี้อยู่ ลบสแนปช็อตก่อน")
     check_unused([HOME / name / f"{k}.qcow2" for k in gone] + [path for path, _, _ in resized])
     for path, size, _ in resized:
         if path.exists():
@@ -485,6 +517,143 @@ def edit(name, raw):
     save(vm)
     for k in gone:
         (HOME / name / f"{k}.qcow2").unlink(missing_ok=True)
+
+
+def make_data_disks(vm, d):
+    for disk, size in vm["data"].items():
+        path = d / f"{disk}.qcow2"
+        if path.exists():
+            continue
+        qemu_img("create", "-f", "qcow2", d / "data.tmp", f"{size}G")
+        (d / "data.tmp").replace(path)
+
+
+def idle(name):
+    """(VM, โฟลเดอร์, ชื่อดิสก์ทุกลูก) ของ VM ที่ปิดอยู่และดิสก์พร้อมให้คัดลอกหรือทำสแนปช็อต"""
+    vm, d = load(name), HOME / name
+    if vm["os"] == "macos":
+        raise UserError("VM macOS ยังใช้ฟังก์ชันนี้ไม่ได้")
+    if alive(name):
+        raise UserError("ปิด VM ก่อน")
+    if vm.get("get") or not (d / "disk.qcow2").exists():
+        raise UserError("ดิสก์ยังไม่พร้อม เปิดเครื่องให้สำเร็จหนึ่งครั้งก่อน")
+    check_unused(d.glob("*.qcow2"))
+    make_data_disks(vm, d)
+    return vm, d, [*vm["data"], "disk"]
+
+
+def copy_state(src, dst):
+    """ค่า UEFI และ TPM ต้องไปคู่กับดิสก์ ไม่งั้นอาจบูตไม่ขึ้นหรือ BitLocker ถามรหัสกู้คืน"""
+    for old in dst.glob("vars-*.fd"):
+        old.unlink()
+    shutil.rmtree(dst / "tpm", ignore_errors=True)
+    for file in src.glob("vars-*.fd"):
+        shutil.copyfile(file, dst / file.name)
+    if (src / "tpm").is_dir():
+        shutil.copytree(src / "tpm", dst / "tpm")
+
+
+def snapshots(name):
+    found = {p.parent.name: json.loads(p.read_text("utf-8")) for p in (HOME / name / "snapshots").glob("*/snapshot.json")}
+    return dict(sorted(found.items(), key=lambda s: s[1]["time"]))
+
+
+def drop_snapshot(d, tag):
+    for path in d.glob("*.qcow2"):
+        if tag in qemu_img("snapshot", "-l", path):
+            qemu_img("snapshot", "-d", tag, path)
+    shutil.rmtree(d / "snapshots" / tag)
+
+
+def snapshot(name, title):
+    vm, d, disks = idle(name)
+    title = str(title or "").strip()[:60]
+    if not title:
+        raise UserError("ตั้งชื่อสแนปช็อตก่อน")
+    tag = "s" + secrets.token_hex(6)
+    saved = d / "snapshots" / tag
+    saved.mkdir(parents=True)
+    try:
+        copy_state(d, saved)
+        for k in disks:
+            qemu_img("snapshot", "-c", tag, d / f"{k}.qcow2")
+        # เขียนท้ายสุด สแนปช็อตที่ทำไม่ครบทุกดิสก์จะได้ไม่ขึ้นในรายการ
+        (saved / "snapshot.json").write_text(json.dumps({"title": title, "time": time.time(), "vm": vm}, ensure_ascii=False), "utf-8")
+    except (UserError, OSError):
+        drop_snapshot(d, tag)
+        raise
+
+
+def find_snapshot(name, tag):
+    vm, d, disks = idle(name)
+    shot = snapshots(name).get(tag)
+    if not shot:
+        raise UserError("ไม่พบสแนปช็อตนี้")
+    return d, disks, shot
+
+
+def revert(name, tag):
+    d, disks, shot = find_snapshot(name, tag)
+    newer = set(disks) - {"disk", *shot["vm"]["data"]}
+    if newer:  # ไม่ลบดิสก์ที่เพิ่มทีหลังให้เอง เพราะข้างในอาจมีไฟล์
+        raise UserError(f"ดิสก์ {', '.join(sorted(newer))} เพิ่มหลังสแนปช็อตนี้ ลบดิสก์นั้นในตั้งค่าก่อน")
+    for k in disks:  # ตรวจให้ครบก่อน จะได้ไม่ย้อนแค่บางดิสก์
+        if tag not in qemu_img("snapshot", "-l", d / f"{k}.qcow2"):
+            raise UserError(f"ดิสก์ {k} ไม่มีสแนปช็อตนี้ จึงย้อนกลับไม่ได้")
+    for k in disks:
+        qemu_img("snapshot", "-a", tag, d / f"{k}.qcow2")
+    copy_state(d / "snapshots" / tag, d)
+    save(shot["vm"])
+
+
+def copy_disks(src, d, jobs, done):
+    """คัดลอกดิสก์ทีละลูกเบื้องหลัง แล้วเรียก done() ระหว่างนั้น VM ต้นทางต้องปิดอยู่ ความคืบหน้าอยู่ที่ VM ในโฟลเดอร์ d"""
+    if alive(src):
+        raise UserError("VM ต้นทางถูกเปิดระหว่างคัดลอก")
+    p = spawn([need("qemu-img", QEMU_HINT), "convert", "-f", "qcow2", *map(str, jobs[0])], d / "log.txt")
+    running[src] = {"p": p, "kind": "create", "source": src != d.name}
+    running[d.name] = running[src] if src == d.name else {"p": p, "kind": "create"}
+    after(p, d, lambda: copy_disks(src, d, jobs[1:], done) if jobs[1:] else done())
+
+
+def check_space(d, disks):
+    size = sum((d / f"{k}.qcow2").stat().st_size for k in disks)
+    if shutil.disk_usage(HOME).free < size:
+        raise UserError(f"พื้นที่ในคอมไม่พอ ต้องการประมาณ {size / 1e9:.1f} GB")
+
+
+def clone(name, to):
+    vm, d, disks = idle(name)
+    new = new_dir(str(to or "").strip())
+    check_space(d, disks)
+    taken, ports = {a for p in HOME.glob("*/vm.json") for a, _ in parse_ports(read(p)["ports"])}, []
+    for outside, inside in parse_ports(vm["ports"]):
+        while outside in taken:
+            outside += 1
+        taken.add(outside)
+        ports.append(f"{outside}:{inside}")
+    new.mkdir()
+    save({**vm, "name": new.name, "mac": new_mac(), "ports": " ".join(ports)})
+    copy_state(d, new)
+
+    def done():  # disk ท้ายสุด เพราะ start() ถือว่ามีไฟล์นี้แล้วคือครบ
+        for k in disks:
+            (new / f"{k}.tmp").replace(new / f"{k}.qcow2")
+    copy_disks(name, new, [("-O", "qcow2", d / f"{k}.qcow2", new / f"{k}.tmp") for k in disks], done)
+
+
+def export(name):
+    vm, d, disks = idle(name)
+    check_space(d, disks)
+    out, stamp = d / "export", time.strftime("%Y%m%d-%H%M%S")
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir()
+
+    def done():
+        files = [f.replace(HOME / "images" / f.name) for f in sorted(out.iterdir())]
+        out.rmdir()
+        running[name]["note"] = "ส่งออกแล้ว: " + ", ".join(map(str, files))
+    copy_disks(name, d, [("-O", "vmdk", d / f"{k}.qcow2", out / f"{name}-{stamp}-{k}.vmdk") for k in disks], done)
 
 
 def free_port():
@@ -535,12 +704,7 @@ def start(name):
     if not (d / "disk.qcow2").exists():
         raise UserError("ดิสก์ยังสร้างไม่เสร็จหรือสร้างไม่สำเร็จ ดูบันทึกของ VM")
     check_unused(d.glob("*.qcow2"))
-    for disk, size in vm["data"].items():
-        path = d / f"{disk}.qcow2"
-        if path.exists():
-            continue
-        qemu_img("create", "-f", "qcow2", d / "data.tmp", f"{size}G")
-        (d / "data.tmp").replace(path)
+    make_data_disks(vm, d)
     for outside, _ in [] if vm.get("net") else parse_ports(vm.get("ports", "")):
         with socket.socket() as s:
             if sys.platform != "win32":  # ไม่นับการเชื่อมต่อเก่าที่เพิ่งปิด ไม่งั้นปิดแล้วเปิด VM ทันทีไม่ได้ (บน Windows ตัวเลือกนี้มีความหมายอื่น)
@@ -567,13 +731,18 @@ def start(name):
         threading.Thread(target=press_any_key, args=(p,), daemon=True).start()
 
 
+def tell(p, command):
+    """สั่ง QEMU บน Windows ตัวอักษรที่ตามติดคำสั่งก่อนหน้าจะหาย จึงนำด้วยช่องว่างให้หายแทน"""
+    p.stdin.write(b"    " + command + b"\n")
+    p.stdin.flush()
+
+
 def press_any_key(p):
     """ตอบ "Press any key to boot from CD" ของตัวติดตั้ง Windows แทนผู้ใช้ ในการเปิดครั้งแรก"""
     for _ in range(15):
         time.sleep(1)
         try:
-            p.stdin.write(b"sendkey spc\n")
-            p.stdin.flush()
+            tell(p, b"sendkey spc")
         except (OSError, ValueError):
             return
 
@@ -586,15 +755,25 @@ def stop(name, force):
         if not force:
             raise UserError("กำลังสร้างอยู่")
         entry["p"].terminate()
-        running.pop(name)
+        for n in [n for n, e in running.items() if e["p"] is entry["p"]]:  # โคลนใช้ VM สองตัวพร้อมกัน
+            running.pop(n)
     elif load(name)["os"] == "macos":  # tart: SIGUSR2 = ขอให้ guest ปิดตัว, SIGINT = ปิดทันที
         entry["p"].send_signal(signal.SIGINT if force else signal.SIGUSR2)
     else:
         try:
-            entry["p"].stdin.write(b"quit\n" if force else b"system_powerdown\n")
-            entry["p"].stdin.flush()
+            if entry.pop("paused", None):  # VM ที่หยุดชั่วคราวรับคำสั่งปิดไม่ได้
+                tell(entry["p"], b"cont")
+            tell(entry["p"], b"quit" if force else b"system_powerdown")
         except OSError:
             pass  # QEMU ปิดไปก่อนแล้ว
+
+
+def pause(name, on):
+    entry = alive(name)
+    if not entry or entry["kind"] != "run" or load(name)["os"] == "macos":
+        raise UserError("VM นี้หยุดชั่วคราวไม่ได้")
+    tell(entry["p"], b"stop" if on else b"cont")
+    entry["paused"] = on
 
 
 def delete(name):
@@ -641,7 +820,10 @@ def listing():
         vm["state"] = {"create": "creating", "run": "running"}[entry["kind"]] if entry else "stopped"
         vm["log"] = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log.read_text("utf-8", "replace")[-1500:]) if log.exists() else ""
         ended = None if entry else running.get(path.parent.name)
-        vm["failed"] = bool(ended and (ended.get("failed") or ended["p"].returncode != 0))
+        vm["paused"] = bool(entry and entry.get("paused"))
+        vm["note"] = (ended or {}).get("note")
+        vm["snapshots"] = [{"id": tag, "title": s["title"], "time": s["time"]} for tag, s in snapshots(vm["name"]).items()]
+        vm["failed"] = bool(ended and not ended.get("source") and (ended.get("failed") or ended["p"].returncode != 0))
         percent = re.findall(r"^(\d+)%", vm["log"], re.M)
         vm["progress"] = int(percent[-1]) if entry and entry["kind"] == "create" and percent else None
         vm["slow"] = vm["state"] == "running" and "failed to initialize" in vm["log"]  # QEMU หาตัวเร่งไม่เจอ
@@ -737,7 +919,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 raise UserError("ข้อมูลไม่ถูกต้อง")
             parts = urllib.parse.urlsplit(self.path).path.split("/")[1:]
             actions = {"start": start, "shutdown": lambda n: stop(n, False), "kill": lambda n: stop(n, True),
-                       "delete": delete, "edit": lambda n: edit(n, body)}
+                       "delete": delete, "edit": lambda n: edit(n, body),
+                       "pause": lambda n: pause(n, True), "resume": lambda n: pause(n, False),
+                       "snapshot": lambda n: snapshot(n, body.get("title")), "revert": lambda n: revert(n, str(body.get("id"))),
+                       "forget": lambda n: drop_snapshot(find_snapshot(n, str(body.get("id")))[0], body["id"]),
+                       "clone": lambda n: clone(n, body.get("to")), "export": export}
             with lock:
                 if parts == ["api", "vms"]:
                     create(body)
@@ -854,10 +1040,9 @@ def resume_after_full(free):
             continue
         if free < LOW_SPACE:
             entry["low"] = True
-        elif entry.pop("low", None):
+        elif entry.pop("low", None) and not entry.get("paused"):
             try:
-                entry["p"].stdin.write(b"cont\n")
-                entry["p"].stdin.flush()
+                tell(entry["p"], b"cont")
             except (OSError, ValueError):
                 pass  # QEMU ปิดไปแล้ว
 
@@ -875,7 +1060,7 @@ def shutdown_all():
         return
     try:
         for n in names:  # สั่งปิดก่อนพิมพ์ เพราะถ้าหน้าต่างถูกปิด Windows ให้เวลาแค่ไม่กี่วินาที
-            stop(n, running[n]["kind"] == "create")
+            stop(n, running.get(n, {}).get("kind") == "create")
         say("กำลังปิด VM:", ", ".join(names), "(กด Ctrl+C อีกครั้งเพื่อปิดทันที)")
         deadline = time.time() + 60
         while time.time() < deadline and any(alive(n) for n in names):
