@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """AnyVM: สร้างและเปิด VM ทุก OS ผ่านเบราว์เซอร์ โดยใช้ QEMU (และ Tart สำหรับ macOS บน Mac ชิป M)"""
-import argparse, gzip, base64, hashlib, hmac, http.server, json, os, platform, re, secrets, shutil
+import argparse, base64, gzip, hashlib, hmac, http.server, json, os, platform, re, secrets, shutil
 import signal, socket, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, webbrowser
 from pathlib import Path
 
@@ -371,8 +371,9 @@ def after(p, d, done):
     threading.Thread(target=wait, daemon=True).start()
 
 
-def download_path(key):
-    return HOME / "images" / (key + (".img" if CATALOG[key][1].endswith("gz") else ".iso"))
+def download_path(vm):
+    """ISO ใช้ร่วมกันทุก VM ส่วนดิสก์สำเร็จรูปใช้ครั้งเดียว จึงอยู่กับ VM ไม่ปนกับไฟล์ของผู้ใช้ใน images"""
+    return HOME / vm["name"] / "download.img" if CATALOG[vm["get"]][1].endswith("gz") else HOME / "images" / (vm["get"] + ".iso")
 
 
 def fetch(key, dest):
@@ -433,6 +434,12 @@ def fetch(key, dest):
         part.replace(dest)
 
 
+def qemu_img(*args):
+    done = subprocess.run([need("qemu-img", QEMU_HINT), *map(str, args)], capture_output=True, text=True)
+    if done.returncode:
+        raise UserError(done.stderr.strip() or "จัดการไฟล์ดิสก์ไม่สำเร็จ")
+
+
 def check_unused(paths):
     """ถ้า AnyVM รอบก่อนถูกบังคับปิด QEMU อาจยังรันอยู่โดยที่ running ไม่รู้ ห้ามลบ ขยาย หรือเปิดไฟล์ที่มันใช้ซ้ำ"""
     img = shutil.which("qemu-img")
@@ -465,9 +472,7 @@ def edit(name, raw):
     check_unused([HOME / name / f"{k}.qcow2" for k in gone] + [path for path, _, _ in resized])
     for path, size, _ in resized:
         if path.exists():
-            done = subprocess.run([need("qemu-img", QEMU_HINT), "resize", "-f", "qcow2", str(path), f"{size}G"], capture_output=True, text=True)
-            if done.returncode:
-                raise UserError(done.stderr.strip() or "ขยายดิสก์ไม่สำเร็จ")
+            qemu_img("resize", "-f", "qcow2", path, f"{size}G")
     save(vm)
     for k in gone:
         (HOME / name / f"{k}.qcow2").unlink(missing_ok=True)
@@ -492,17 +497,15 @@ def start(name):
     if alive(name):
         raise UserError("VM นี้กำลังทำงานอยู่")
     if vm.get("get"):
-        got = download_path(vm["get"])
+        got = download_path(vm)
         if not got.exists():
-            if any(e.get("get") == vm["get"] and alive(n) for n, e in running.items()):
+            if any(e.get("get") == got and alive(n) for n, e in running.items()):
                 raise UserError("VM อีกตัวกำลังโหลดไฟล์นี้อยู่ รอให้เสร็จแล้วกดเปิดเครื่อง")
             p = spawn([sys.executable, str(HERE / "anyvm.py"), "--fetch", vm["get"], str(got)], d / "log.txt")
-            running[name] = {"p": p, "kind": "create", "get": vm["get"]}
+            running[name] = {"p": p, "kind": "create", "get": got}
             return after(p, d, lambda: start(name))
-        if got.suffix == ".img":  # นำเข้าแทนดิสก์เปล่า แล้วลบ เพื่อให้ VM ตัวต่อไปได้รุ่นล่าสุด
-            done = subprocess.run([need("qemu-img", QEMU_HINT), "convert", "-f", "raw", "-O", "qcow2", str(got), str(d / "disk.tmp")], capture_output=True, text=True)
-            if done.returncode:
-                raise UserError(done.stderr.strip() or "นำเข้าดิสก์ไม่สำเร็จ")
+        if got.suffix == ".img":  # นำเข้าแทนดิสก์เปล่า ครั้งเดียว
+            qemu_img("convert", "-f", "raw", "-O", "qcow2", got, d / "disk.tmp")
             (d / "disk.tmp").replace(d / "disk.qcow2")
             vm["get"] = ""
             save(vm)
@@ -527,9 +530,7 @@ def start(name):
         path = d / f"{disk}.qcow2"
         if path.exists():
             continue
-        made = subprocess.run([need("qemu-img", QEMU_HINT), "create", "-f", "qcow2", str(d / "data.tmp"), f"{size}G"], capture_output=True, text=True)
-        if made.returncode:
-            raise UserError(made.stderr.strip() or "สร้างดิสก์ข้อมูลไม่สำเร็จ")
+        qemu_img("create", "-f", "qcow2", d / "data.tmp", f"{size}G")
         (d / "data.tmp").replace(path)
     for outside, _ in [] if vm.get("net") else parse_ports(vm.get("ports", "")):
         with socket.socket() as s:
@@ -597,8 +598,8 @@ def delete(name):
         if done.returncode and "does not exist" not in done.stderr:
             raise UserError(done.stderr.strip())
     shutil.rmtree(HOME / name)
-    if vm.get("get") and not any(e.get("get") == vm["get"] and alive(n) for n, e in running.items()):
-        Path(f"{download_path(vm['get'])}.part").unlink(missing_ok=True)
+    if vm.get("get") and not any(e.get("get") == download_path(vm) and alive(n) for n, e in running.items()):
+        Path(f"{download_path(vm)}.part").unlink(missing_ok=True)
     running.pop(name, None)
 
 

@@ -102,7 +102,7 @@ const CHOICES = [
   { id: 'linux', get: 'netboot', os: 'linux', title: 'Linux และ BSD อื่น ๆ', text: 'เลือกจากเมนู เช่น Debian, Fedora', note: 'เปิดเมนู netboot.xyz ให้เลือกระบบที่ต้องการ แล้วติดตั้งผ่านอินเทอร์เน็ต' },
   { id: 'windows', os: 'windows', title: 'Windows', text: 'ใช้ไฟล์ ISO จาก Microsoft' },
   { id: 'macos', os: 'macos', title: 'macOS', text: 'โหลดจาก Apple ให้เอง', note: 'เลือกไฟล์ IPSW เองได้ ถ้าเว้นว่างจะโหลดรุ่นล่าสุด' },
-  { id: 'tinynas', get: 'tinynas', os: 'linux', ram: 1024, disk: 1, data: true, ports: '80', title: 'TinyNAS (ตัวอย่าง)', text: 'ทำ NAS เก็บไฟล์ในบ้าน (โหลดประมาณ 40 MB)', note: 'โหลด TinyNAS รุ่นล่าสุดแล้วเปิดให้เอง พร้อมดิสก์เก็บไฟล์หนึ่งลูก (ตั้งขนาดได้ใน ปรับแต่ง) เปิดแล้วให้กดลิงก์ที่ขึ้นใน AnyVM เพื่อตั้งรหัสผู้ดูแลทันที' },
+  { id: 'tinynas', get: 'tinynas', os: 'linux', ram: 1024, disk: 1, nas: true, title: 'TinyNAS (ตัวอย่าง)', text: 'ทำ NAS เก็บไฟล์ในบ้าน (โหลดประมาณ 40 MB)', note: 'โหลด TinyNAS รุ่นล่าสุดแล้วเปิดให้เอง พร้อมดิสก์เก็บไฟล์หนึ่งลูก (ตั้งขนาดได้ใน ปรับแต่ง) เปิดแล้วให้กดลิงก์ที่ขึ้นใน AnyVM เพื่อตั้งรหัสผู้ดูแลทันที สร้างตอนใช้เน็ตบ้านเท่านั้น เพราะคนอื่นใน Wi-Fi เดียวกันเปิดหน้าตั้งรหัสได้เหมือนกัน' },
   { id: 'vm', os: 'linux', title: 'มีไฟล์เอง', text: 'ISO ของระบบอื่น หรือรุ่นเก่า', custom: true },
 ];
 let data = { vms: [], images: [] }, editing = null, last = '', choice = null, uploading = null;
@@ -213,8 +213,13 @@ function choose(c) {
   choice = c; f.os.value = c.os; f.arch.value = c.get ? 'x86_64' : data.arch;
   adapt(); defaults();
   if (c.ram) { f.ram.value = c.ram; f.disk.value = c.disk; }
-  $('disks').replaceChildren(); f.ports.value = c.ports || '';
-  if (c.data) diskRow('', newDisk());
+  $('disks').replaceChildren(); f.ports.value = '';
+  $('diskbox').hidden = !!c.nas;  // ดิสก์ระบบของ NAS มาสำเร็จรูป ตั้งขนาดไม่ได้
+  if (c.nas) {
+    let port = 8080;
+    while (data.vms.some(v => ` ${v.ports}`.includes(` ${port}:`))) port++;
+    f.ports.value = port + ':80'; diskRow('', newDisk());
+  }
   let name = c.id, n = 2;
   while (data.vms.some(v => v.name === name)) name = c.id + '-' + n++;
   f.name.value = name;

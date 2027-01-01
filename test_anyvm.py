@@ -88,6 +88,27 @@ class Args(unittest.TestCase):
         self.assertFalse((d / "data.qcow2").exists())
         self.assertEqual(list(anyvm.load("t")["data"]), ["data2", "data3"])  # ไม่ใช้ชื่อของลูกที่เพิ่งลบ
 
+    def test_ready_made_disk_is_imported_once(self):
+        d, mine, made = anyvm.HOME / "nas", anyvm.HOME / "images" / "tinynas.img", []
+        d.mkdir()
+        self.addCleanup(anyvm.shutil.rmtree, d)
+        self.addCleanup(mine.unlink)
+        mine.write_text("mine")
+        (d / "disk.qcow2").write_text("blank")
+        (d / "download.img").write_text("nas")
+        anyvm.save(anyvm.validate({**BASE, "name": "nas", "get": "tinynas"}))
+
+        def convert(*args):
+            made.append(args[0])
+            Path(args[-1]).write_bytes(Path(args[-2]).read_bytes())
+        with mock.patch.object(anyvm, "qemu_img", convert), mock.patch.object(anyvm, "check_unused"), \
+                mock.patch.object(anyvm, "spawn", lambda *a: mock.Mock(**{"poll.return_value": 0})), mock.patch.dict(anyvm.running):
+            anyvm.start("nas")
+            (d / "disk.qcow2").write_text("nas with settings")
+            anyvm.start("nas")
+        self.assertEqual((made, (d / "disk.qcow2").read_text()), (["convert"], "nas with settings"))
+        self.assertEqual((mine.read_text(), (d / "download.img").exists()), ("mine", False))
+
     def test_resume_after_full_disk(self):
         vm, tart = mock.Mock(), mock.Mock()
         with mock.patch.dict(anyvm.running, {"a": {"p": vm, "port": 5900}, "m": {"p": tart}}, clear=True):
