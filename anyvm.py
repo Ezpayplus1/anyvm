@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """AnyVM: สร้างและเปิด VM ทุก OS ผ่านเบราว์เซอร์ โดยใช้ QEMU (และ Tart สำหรับ macOS บน Mac ชิป M)"""
-import argparse, base64, gzip, hashlib, hmac, http.server, json, os, platform, re, secrets, shutil
+import argparse, base64, bz2, gzip, hashlib, hmac, http.server, json, os, platform, re, secrets, shutil
 import signal, socket, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, webbrowser
 from pathlib import Path
 
@@ -18,6 +18,9 @@ CATALOG = {
     "netboot": ("https://github.com/netbootxyz/netboot.xyz/releases/latest/download/netboot.xyz-sha256-checksums.txt", r"netboot\.xyz\.iso"),
     "tinynas": ("https://github.com/Ezpayplus1/tinynas/releases/latest/download/SHA256SUMS", r"tinynas-[\d.]+\.img\.gz"),  # ดิสก์ที่ติดตั้งมาแล้ว
 }
+# edk2-i386-vars.fd จาก QEMU 11.1 (ที่เก็บค่า UEFI แบบว่าง) เพราะ QEMU 11.2 ขึ้นไปไม่มีไฟล์นี้มาให้
+BLANK_VARS = ("QlpoOTFBWSZTWaqt0BIAAAL3/f3ExAgArUnlwViGQAHORgoXEeA4gEAIAUAAKAugAIQhTUepkeoAAwgGgxGnqNGQ8k8oyCSUjQAADQAAAAAAAhaoNZAoJYEQDOYzb5QC"
+              "mwR1si2CueTuzyfJj9zeo9lSLxK+eOKBrhuhWhC+S5kKOtEiZ5eKk0oQmhnK5B9V+rdGSCIgACAQfbnzw59ZAgQB2YEgQB1ZJAIA/JIEAFVgAb+LuSKcKEhVVugJAA==")
 running = {}  # name -> {"p": Popen, "kind": "run" | "create", "port", "password", "get"}
 lock = threading.RLock()
 
@@ -227,6 +230,9 @@ def find_firmware(vm, share):
     for code, blank_vars in pairs:
         if code.is_file() and blank_vars.is_file():
             return code, blank_vars
+    code = share / "edk2-x86_64-code.fd"
+    if vm["arch"] == "x86_64" and vm["firmware"] == "uefi" and code.is_file():  # QEMU 11.2 ขึ้นไปบน Windows และ Mac
+        return code, None
     raise UserError("ไม่พบเฟิร์มแวร์ UEFI" + (" แบบ Secure Boot (มีบน Linux ที่ติดตั้งแพ็กเกจ ovmf)" if vm["firmware"] == "secure" else ""))
 
 
@@ -261,7 +267,10 @@ def qemu_args(vm, port, tpm=False):
         code, blank_vars = find_firmware(vm, Path(exe).resolve().parent.parent / "share/qemu" if sys.platform != "win32" else Path(exe).parent / "share")
         nvram = d / f"vars-{vm['firmware']}.fd"
         if not nvram.exists():
-            shutil.copyfile(blank_vars, nvram)
+            if blank_vars:
+                shutil.copyfile(blank_vars, nvram)
+            else:
+                nvram.write_bytes(bz2.decompress(base64.b64decode(BLANK_VARS)))
         args += ["-drive", f"if=pflash,format=raw,readonly=on,file={q(code)}", "-drive", f"if=pflash,format=raw,file={q(nvram)}"]
         if vm["firmware"] == "secure":
             args += ["-global", "driver=cfi.pflash01,property=secure,value=on"]

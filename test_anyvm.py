@@ -38,6 +38,22 @@ class Args(unittest.TestCase):
         self.assertIn("-machine pc ", self.args(os="legacy"))
         self.assertIn("-machine virt ", self.args(arch="aarch64", firmware="uefi"))
 
+    def test_uefi_without_vars_file(self):  # QEMU 11.2 ขึ้นไปไม่มี edk2-i386-vars.fd
+        self.enter[1].stop()
+        nvram = anyvm.HOME / "t" / "vars-uefi.fd"
+        nvram.unlink(missing_ok=True)
+        share, code = Path(tempfile.mkdtemp()), "edk2-x86_64-code.fd"
+        (share / code).write_bytes(bytes(3653632))
+        real, vm = anyvm.find_firmware, {"arch": "x86_64", "firmware": "uefi"}
+        with mock.patch.object(anyvm, "Path", lambda p: Path("/none") if str(p).startswith("/usr/share") else Path(p)):
+            with self.assertRaises(anyvm.UserError):
+                real({**vm, "firmware": "secure"}, share)
+            with mock.patch.object(anyvm, "find_firmware", lambda vm, _: real(vm, share)):
+                self.assertIn(code, self.args(firmware="uefi"))
+        self.assertEqual(hashlib.sha256(nvram.read_bytes()).hexdigest(), "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e")
+        nvram.unlink()
+        self.enter[1].start()
+
     def test_same_network_as_host(self):
         with mock.patch.object(anyvm, "networks", lambda: ["br0"]):
             for system, expected in (("linux", "bridge,id=net,br=br0"), ("win32", "tap,id=net,ifname=br0")):
